@@ -1,0 +1,67 @@
+# 进度
+
+## 总览
+
+### 主路径：计算与集成
+
+| 级别 | 主题 | 状态 | 完成日期 | 验收结果 |
+|---|---|---|---|---|
+| M0 | 参照系与环境 | 已完成 | 2026-10-26 | 见下 |
+| M1 | 单序列 Transformer | 进行中 | | |
+
+### 可选支线：控制面（纯 Python，暂停）
+
+| 级别 | 主题 | 状态 | 完成日期 | 验收结果 |
+|---|---|---|---|---|
+| C0 | 单请求生成循环 | 暂停 | | |
+| C1 | 多请求队列 | 未开始 | | |
+| C2 | 静态批处理 | 未开始 | | |
+| C3 | 连续批处理 | 未开始 | | |
+| C4 | prefill / decode + budget | 未开始 | | |
+| C5 | chunked prefill | 未开始 | | |
+| C6 | 分页 KV 分配器 | 未开始 | | |
+| C7 | Radix cache（纯 Python） | 未开始 | | |
+| C8 | 接口收口 | 未开始 | | |
+
+| M2 | KV cache + 分页 attention | 未开始 | | |
+| M3 | 批处理 + prefill/decode + 采样 | 未开始 | | |
+| M4 | 调度器 + chunked prefill | 未开始 | | |
+| M5 | Radix cache | 未开始 | | |
+| M6 | Engine 完整化 + CUDA graph | 未开始 | | |
+| M7 | 多进程服务 | 未开始 | | |
+| M8 | Overlap scheduling | 未开始 | | |
+| M9 | Tensor Parallel | 未开始 | | |
+| M10 | Kernel / MoE（选做） | 未开始 | | |
+
+## M0 检查清单
+
+前六项已由 Claude 在 2026-10-26 跑通，2026-10-27 用离线模式复跑通过（见下），重点看日志里的数据流。
+
+- [x] `scripts/run_rebuild.sh scripts/env_check.py` 通过，且 `minisgl` 指向本仓库
+- [x] 原仓库 greedy 跑通，记录首次耗时
+- [x] 原仓库连跑两次，token 完全一致
+- [x] HF greedy 跑通
+- [x] `compare_tokens.py` 对比结果记录在下面
+- [x] `oracle/hf_logits.py` 生成 M1 的 logits 参照
+- [x] `notes/M0.md` 写完，三张口述题能答
+
+## 记录
+
+### M0（2026-10-26 基线）
+
+- 环境快照：Python 3.12.14，torch 2.8.0+cu129，transformers 4.57.3，flashinfer 0.7.0.post1，GPU RTX 4060 Laptop 8GB（sm_89），初始 free 6.9GiB
+- 原仓库首次运行：init 7.78s + generate 12.59s（含 flashinfer JIT）
+- 原仓库第二次运行：init 5.72s + generate 0.85s（JIT 缓存命中）
+- 原仓库两次运行：token 完全一致
+- HF vs 原仓库（prompt = "The capital of France is"，greedy，8 tokens）：
+  - input_ids：MATCH（5 tokens）
+  - output_ids：MATCH（8 tokens）
+  - 输出文本：`" Paris. The capital of France is also"`
+- 显存（`--memory-ratio 0.5 --cuda-graph-max-bs 0`）：KV cache 21133 tokens / 2.26GiB，初始化后剩余 3.33GiB
+- 本机限制：`sgl_kernel` 只有 sm100 构建，在 sm_89 上 import 失败；`fa` 后端和 fused MoE 不可用，`auto` 选 `fi`，实测可用
+- 遇到的问题：无
+- 2026-10-27 复跑（离线模式，`--model` 指本地 snapshot）：原仓库 init 4.40s + generate 1.41s，第二次 2.50s + 0.79s；两次 token 一致；HF vs 原仓库 input/output 全 MATCH
+
+### M1
+
+（待填）

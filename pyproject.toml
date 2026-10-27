@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+# 注意：包名与原仓库相同（minisgl）。默认用 scripts/run_rebuild.sh 通过
+# PYTHONPATH 运行；如果要 pip install -e .，请用独立的虚拟环境，不要装进
+# 已经 editable 安装原仓库的那个环境。
+
+[project]
+name = "minisgl"
+version = "0.1.0"
+description = "A from-scratch rebuild of mini-sglang for learning"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "accelerate",
+    "msgpack",
+    "modelscope",
+    "torch<2.10.0",
+    "transformers>=4.56.0,<=4.57.3",
+    "flashinfer-python>=0.5.3",
+    "pyzmq",
+    "uvicorn",
+    "fastapi",
+    "prompt_toolkit",
+    "openai",
+    "apache-tvm-ffi>=0.1.4",
+    "sgl_kernel>=0.3.17.post1",
+    "quack-kernels",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=6.0",
+    "pytest-cov>=2.0",
+    "black>=22.0",
+    "ruff>=0.11.0",
+]
+
+[tool.setuptools]
+include-package-data = true
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+"*" = ["csrc/**/*"]
+
+[tool.black]
+line-length = 100
+target-version = ['py310']
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+lint.select = ["W", "F", "I", "C4"]
+lint.ignore = ["E501", "B008", "C901"]
+exclude = [".git", ".venv", "build", "dist", "__pycache__"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = ["--strict-markers", "--strict-config"]

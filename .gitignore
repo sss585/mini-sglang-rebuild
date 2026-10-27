@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.vscode/
+.ruff_cache/
+.mypy_cache/
+oracle/out/
+*.npy
+*.npz
