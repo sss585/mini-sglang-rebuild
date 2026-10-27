@@ -7,7 +7,7 @@
 | 级别 | 主题 | 状态 | 完成日期 | 验收结果 |
 |---|---|---|---|---|
 | M0 | 参照系与环境 | 已完成 | 2026-10-26 | 见下 |
-| M1 | 单序列 Transformer | 进行中 | | |
+| M1 | 单序列 Transformer | 已完成 | 2026-10-27 | logits 逐位一致；greedy 8 tokens 一致 |
 
 ### 可选支线：控制面（纯 Python，暂停）
 
@@ -62,6 +62,13 @@
 - 遇到的问题：无
 - 2026-10-27 复跑（离线模式，`--model` 指本地 snapshot）：原仓库 init 4.40s + generate 1.41s，第二次 2.50s + 0.79s；两次 token 一致；HF vs 原仓库 input/output 全 MATCH
 
-### M1
+### M1（2026-10-27）
 
-（待填）
+- 实现：config → weight → base → norm → rotary → embedding → activation → linear → qwen3
+- 验收：`scripts/run_rebuild.sh tests/test_qwen3.py`
+  - 最后一个位置 logits（bf16）：`max |diff| = 0.0000`，argmax 一致
+  - greedy 8 tokens：`[12095, 13, 576, 6722, 315, 9625, 374, 1083]`，与 HF 完全一致
+  - 输出文本：`" Paris. The capital of France is also"`
+- 全部测试：base / config / weight / norm / rotary / embedding / activation / linear / qwen3 均 ALL PASS
+- 已知简化：无 KV cache、无 batching/Context、无 fused residual norm；M2/M3/M6 收敛
+- 遇到的问题：RoPE 的 `[T,H,D]` 形状识别错误（已修复）；tied lm_head 需 pop checkpoint 的 `lm_head.weight`

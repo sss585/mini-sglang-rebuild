@@ -69,7 +69,7 @@ scripts/run_rebuild.sh scripts/env_check.py
 | 级别 | 新增机制 | 预计 | 状态 |
 |---|---|---|---|
 | M0 | 参照系与环境 | 0.5–1 天 | ☑ |
-| M1 | 单序列 Transformer | 2–3 天 | ☐ |
+| M1 | 单序列 Transformer | 2–3 天 | ☑ |
 | M2 | KV cache + 分页 attention | 3–4 天 | ☐ |
 | M3 | 批处理 + prefill/decode + 采样 | 3 天 | ☐ |
 | M4 | 调度器 + chunked prefill | 4 天 | ☐ |
