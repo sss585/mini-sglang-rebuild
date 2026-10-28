@@ -4,6 +4,7 @@ layer层---各级算子
 """
 
 from .activation import gelu_and_mul, silu_and_mul
+from .attention import AttentionLayer
 from .base import BaseOP, OPList, StateLessOP
 from .embedding import ParallelLMHead, VocabParallelEmbedding
 from .linear import LinearReplicated
@@ -23,4 +24,5 @@ __all__ = [
     "VocabParallelEmbedding",
     "ParallelLMHead",
     "LinearReplicated",
+    "AttentionLayer",
 ]

@@ -23,7 +23,7 @@
 | C7 | Radix cache（纯 Python） | 未开始 | | |
 | C8 | 接口收口 | 未开始 | | |
 
-| M2 | KV cache + 分页 attention | 未开始 | | |
+| M2 | KV cache + 分页 attention | 已完成 | 2026-10-28 | logits 逐位一致；page_size 1/16 输出一致 |
 | M3 | 批处理 + prefill/decode + 采样 | 未开始 | | |
 | M4 | 调度器 + chunked prefill | 未开始 | | |
 | M5 | Radix cache | 未开始 | | |
@@ -72,3 +72,15 @@
 - 全部测试：base / config / weight / norm / rotary / embedding / activation / linear / qwen3 均 ALL PASS
 - 已知简化：无 KV cache、无 batching/Context、无 fused residual norm；M2/M3/M6 收敛
 - 遇到的问题：RoPE 的 `[T,H,D]` 形状识别错误（已修复）；tied lm_head 需 pop checkpoint 的 `lm_head.weight`
+
+### M2（2026-10-28）
+
+- 实现：kvcache/base → mha_pool → attention/base → torch_ref → layers/attention → core(Context/Req/Batch) → models/runner → qwen3 接入 KV cache
+- 验收：`scripts/run_rebuild.sh tests/test_attention.py`、`tests/test_qwen3.py`
+  - 最后一个位置 logits（bf16）：`max |diff| = 0.0000`
+  - prefill + 8 次 decode 的 greedy tokens 与 HF 完全一致
+  - `page_size=1` 与 `page_size=16` 输出完全一致
+  - 显存手算：112 KiB/token × 21133 tokens ≈ 2.26 GiB，与 M0 原仓库日志一致
+- 全部测试：base / config / weight / norm / rotary / embedding / activation / linear / core / kvcache / attention / qwen3 均 ALL PASS
+- 已知简化：torch_ref attention（非 FlashInfer）、SimpleRunner（非 Scheduler）、无 chunked prefill / 前缀复用 / TP
+- 遇到的问题：完整 prefill 用显式 mask 时，单层差 0.0005，28 层累积到 0.28；改为完整 prefill 用 `is_causal=True`、decode 不遮、chunked prefill 才用显式 mask 后恢复 0.0
