@@ -74,7 +74,11 @@ class SimpleRunner:
         self.req: Req | None = None
 
     def prefill(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """输入整段 prompt，返回 [T, vocab] 的 logits。"""
+        """输入整段 prompt，返回 [bs, vocab] 的 logits（单请求时 bs=1）。
+
+        模型只对每条请求的最后一个 token 做 lm_head；前面的 hidden
+        仍然会计算，用于产生 K/V 和因果 attention。
+        """
         input_ids = input_ids.detach().cpu().view(-1)
         T = input_ids.numel()
         assert 0 < T <= self.max_seq_len

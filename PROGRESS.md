@@ -8,6 +8,15 @@
 |---|---|---|---|---|
 | M0 | 参照系与环境 | 已完成 | 2026-10-26 | 见下 |
 | M1 | 单序列 Transformer | 已完成 | 2026-10-27 | logits 逐位一致；greedy 8 tokens 一致 |
+| M2 | KV cache + 分页 attention | 已完成 | 2026-10-28 | logits 逐位一致；page_size 1/16 输出一致 |
+| M3 | 批处理 + prefill/decode + 采样 | 已完成 | 2026-10-30 | batch == 逐条；greedy 与 M2 一致；采样可复现 |
+| M4 | 调度器 + chunked prefill | 未开始 | | |
+| M5 | Radix cache | 未开始 | | |
+| M6 | Engine 完整化 + CUDA graph | 未开始 | | |
+| M7 | 多进程服务 | 未开始 | | |
+| M8 | Overlap scheduling | 未开始 | | |
+| M9 | Tensor Parallel | 未开始 | | |
+| M10 | Kernel / MoE（选做） | 未开始 | | |
 
 ### 可选支线：控制面（纯 Python，暂停）
 
@@ -22,16 +31,6 @@
 | C6 | 分页 KV 分配器 | 未开始 | | |
 | C7 | Radix cache（纯 Python） | 未开始 | | |
 | C8 | 接口收口 | 未开始 | | |
-
-| M2 | KV cache + 分页 attention | 已完成 | 2026-10-28 | logits 逐位一致；page_size 1/16 输出一致 |
-| M3 | 批处理 + prefill/decode + 采样 | 未开始 | | |
-| M4 | 调度器 + chunked prefill | 未开始 | | |
-| M5 | Radix cache | 未开始 | | |
-| M6 | Engine 完整化 + CUDA graph | 未开始 | | |
-| M7 | 多进程服务 | 未开始 | | |
-| M8 | Overlap scheduling | 未开始 | | |
-| M9 | Tensor Parallel | 未开始 | | |
-| M10 | Kernel / MoE（选做） | 未开始 | | |
 
 ## M0 检查清单
 
@@ -84,3 +83,15 @@
 - 全部测试：base / config / weight / norm / rotary / embedding / activation / linear / core / kvcache / attention / qwen3 均 ALL PASS
 - 已知简化：torch_ref attention（非 FlashInfer）、SimpleRunner（非 Scheduler）、无 chunked prefill / 前缀复用 / TP
 - 遇到的问题：完整 prefill 用显式 mask 时，单层差 0.0005，28 层累积到 0.28；改为完整 prefill 用 `is_causal=True`、decode 不遮、chunked prefill 才用显式 mask 后恢复 0.0
+
+### M3（2026-10-30）
+
+- 实现：core(SamplingParams/Req/Batch) → engine/sample → engine/engine → scheduler/table/utils/prefill/decode/scheduler
+- 验收：`scripts/run_rebuild.sh tests/test_sample.py`、`tests/test_scheduler.py`
+  - 三条长度不同（5/7/3）的请求一次 batch forward，结果与逐条 forward 完全一致
+  - greedy 8 tokens 与 M2/HF 完全一致；`page_size=1` 与 16 一致
+  - `max_tokens` 生效；EOS 提前结束正确
+  - `temperature=0.8, top_k=50, top_p=0.9` 同一 seed 两次运行结果一致
+- 全部测试：activation / attention / base / config / core / embedding / kvcache / linear / norm / qwen3 / rotary / sample / scheduler / weight 均 ALL PASS
+- 已知简化：纯 PyTorch 采样、静态 page_table 行分配、无 chunked prefill / 前缀复用 / CUDA graph / 重叠调度
+- 遇到的问题：`is_greedy` 在 temperature=0 时与 top_k 无关（测试断言写错）；float32 下 `1e-6` 不能直接 `==`；EOS 结束时 `can_decode` 可能仍为真，必须显式移出 running

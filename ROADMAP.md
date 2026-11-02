@@ -71,7 +71,7 @@ scripts/run_rebuild.sh scripts/env_check.py
 | M0 | 参照系与环境 | 0.5–1 天 | ☑ |
 | M1 | 单序列 Transformer | 2–3 天 | ☑ |
 | M2 | KV cache + 分页 attention | 3–4 天 | ☑ |
-| M3 | 批处理 + prefill/decode + 采样 | 3 天 | ☐ |
+| M3 | 批处理 + prefill/decode + 采样 | 3 天 | ☑ |
 | M4 | 调度器 + chunked prefill | 4 天 | ☐ |
 | M5 | Radix cache | 5 天 | ☐ |
 | M6 | Engine 完整化 + CUDA graph | 3 天 | ☐ |

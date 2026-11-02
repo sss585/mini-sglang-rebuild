@@ -168,15 +168,25 @@ class Qwen3ForCausalLM(BaseLLMModel):
         )
         super().__init__()
 
-    def forward(self, input_ids: torch.Tensor | None = None) -> torch.Tensor:
-        """返回 logits [T, vocab]。
+    def forward(self) -> torch.Tensor:
+        """返回 logits [bs, vocab]。
 
-        - 不传 input_ids：从当前 Context 的 batch 里取（原仓库行为）；
-        - 传 input_ids：直接用它，方便测试/调试。
+        只对每条请求的最后一个 token 做 lm_head：
+
+        - prefill：hidden 是 [T, hidden]，用 get_last_indices 选出
+          每条请求的最后一个位置，变成 [bs, hidden]；
+        - decode：每条请求本来就只有 1 个 token，T = bs，不需要选。
+
+        前面的 token 的 hidden 仍然会计算（它们要产生 K/V、参与因果
+        attention），只是不再为它们做 vocab 维的投影。
         """
-        if input_ids is None:
-            input_ids = get_global_ctx().batch.input_ids
-        hidden = self.model(input_ids)
+        batch = get_global_ctx().batch
+        hidden = self.model(batch.input_ids)
+
+        if batch.is_prefill:
+            indices = batch.attn_metadata.get_last_indices(batch.size)
+            hidden = hidden[indices]
+
         return self.lm_head(hidden)
 
 
