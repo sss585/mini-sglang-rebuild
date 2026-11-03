@@ -10,6 +10,8 @@ import torch
 if TYPE_CHECKING:
     from minisgl.core import SamplingParams
 
+    from .prefill import ChunkedReq
+
 
 @dataclass
 class PendingReq:
@@ -27,6 +29,10 @@ class PendingReq:
     uid: int
     input_ids: torch.Tensor  # CPU
     sampling_params: SamplingParams
+
+    # M4：如果这条请求的 prompt 还没 prefill 完，这里保存"最后一块"
+    # 对应的 ChunkedReq。下一轮从这个对象的 cached_len 继续切。
+    chunked_req: ChunkedReq | None = None #新增一块  
 
     @property
     def input_len(self) -> int:

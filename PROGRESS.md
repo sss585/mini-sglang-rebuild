@@ -10,7 +10,7 @@
 | M1 | 单序列 Transformer | 已完成 | 2026-10-27 | logits 逐位一致；greedy 8 tokens 一致 |
 | M2 | KV cache + 分页 attention | 已完成 | 2026-10-28 | logits 逐位一致；page_size 1/16 输出一致 |
 | M3 | 批处理 + prefill/decode + 采样 | 已完成 | 2026-10-30 | batch == 逐条；greedy 与 M2 一致；采样可复现 |
-| M4 | 调度器 + chunked prefill | 未开始 | | |
+| M4 | 调度器 + chunked prefill | 已完成 | 2026-11-02 | chunked == 整段；短请求不被饿死；decode_first 生效 |
 | M5 | Radix cache | 未开始 | | |
 | M6 | Engine 完整化 + CUDA graph | 未开始 | | |
 | M7 | 多进程服务 | 未开始 | | |
@@ -95,3 +95,15 @@
 - 全部测试：activation / attention / base / config / core / embedding / kvcache / linear / norm / qwen3 / rotary / sample / scheduler / weight 均 ALL PASS
 - 已知简化：纯 PyTorch 采样、静态 page_table 行分配、无 chunked prefill / 前缀复用 / CUDA graph / 重叠调度
 - 遇到的问题：`is_greedy` 在 temperature=0 时与 top_k 无关（测试断言写错）；float32 下 `1e-6` 不能直接 `==`；EOS 结束时 `can_decode` 可能仍为真，必须显式移出 running
+
+### M4（2026-11-02）
+
+- 实现：scheduler/config → prefill(ChunkedReq/PrefillAdder) → scheduler 配置化与 chunk 处理 → torch_ref 的 chunked attention
+- 验收：`scripts/run_rebuild.sh tests/test_prefill.py`、`tests/test_scheduler.py`
+  - 10-token prompt 按预算 4 切成 4/4/2；前两块不采样，最后一块才出 token
+  - chunked prefill 与整段 prefill 输出完全一致，也与 HF greedy 一致
+  - 20-token 长请求分 5 块，短请求第 5 步开始，不被无限拖后
+  - `decode_first=True` 时 decode 先于 prefill
+- 全部测试：activation / attention / base / config / core / embedding / kvcache / linear / norm / prefill / qwen3 / rotary / sample / scheduler / weight 均 ALL PASS
+- 已知简化：chunked attention 用“左补零 q + is_causal”保证数值一致（M6 换 FlashInfer）；无 CacheManager 预留、无混合 prefill+decode batch、无前缀复用
+- 遇到的问题：显式 bool mask 与 is_causal 触发不同 SDPA kernel，单层差 1e-5，28 层累积到 0.2656，第 6 个 token 分叉；改为补零 + is_causal 后 logits diff 恢复 0.0

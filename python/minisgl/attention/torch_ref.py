@@ -153,9 +153,24 @@ class TorchRefBackend(BaseAttnBackend):
             # 三种情况：
             # 1. 完整 prefill（cached_len=0 且 q_len=kv_len）：
             #    用 is_causal=True，和 M1/HF 的 SDPA 路径保持一致；
-            # 2. decode（q_len=1）：没有未来 token 需要遮，直接不做 mask；
-            # 3. chunked prefill（cached_len > 0 且 q_len < kv_len）：
-            #    显式构造因果 mask，query 的全局位置是 cached_len + i。
+            # 2. decode（q_len=1，且不是 prefill）：
+            #    没有未来 token 需要遮，直接不做 mask；
+            # 3. chunked prefill（cached_len > 0）：
+            #    query 只是序列末尾的一段，需要“右下角对齐”的因果 mask。
+            #
+            # 为什么用“前面补零 q”而不是显式 bool mask：
+            # PyTorch 会根据 mask 类型选择不同 kernel。显式 bool mask 和
+            # is_causal=True 可能落到不同后端，单层差 1e-5，28 层累积后
+            # 会让 chunked / 整段 prefill 的 greedy token 分叉。
+            #
+            # 把 q 前面补 cached_len 个 0，凑成和 k 等长的 [1, H, kv_len, D]，
+            # 再用 is_causal=True：第 i 行只看 key 0..i，真实 query 位于
+            # 第 cached_len..kv_len-1 行，正好对应全局位置。
+            # 这样两条 prefill 路径走同一个 causal kernel，结果可逐位一致。
+            #
+            # 代价：dummy query 也会被计算，chunk 越小时浪费越多。
+            # 这是 torch_ref 为了数值一致性做的取舍；M6 换 FlashInfer 后，
+            # 它原生支持带 offset 的 causal，不需要补零。
             if cached_len == 0 and q_len == kv_len:
                 out = F.scaled_dot_product_attention(
                     q_b,
@@ -164,7 +179,8 @@ class TorchRefBackend(BaseAttnBackend):
                     is_causal=True,
                     scale=head_dim**-0.5,
                 )
-            elif q_len == 1:
+            elif not meta.is_prefill:
+                # decode：q_len=1，所有历史 key 都能看。
                 out = F.scaled_dot_product_attention(
                     q_b,
                     k_b,
@@ -173,41 +189,20 @@ class TorchRefBackend(BaseAttnBackend):
                     scale=head_dim**-0.5,
                 )
             else:
-                # 情况 3：chunked prefill（前缀已缓存，本步只算一个 chunk）。
-                #
-                # 此时 q_len < kv_len，query 只是整条序列末尾的一段。
-                # 不能直接用 is_causal=True：它假设 q/k 是方阵、并且
-                # 从位置 0 开始对齐；而这里 query 的全局位置是
-                # cached_len .. cached_len+q_len-1。
-                #
-                # query 的全局位置：
-                #   第 0 个 query -> cached_len
-                #   第 1 个 query -> cached_len + 1
-                # key 的全局位置：0 .. kv_len-1
-                #
-                # mask[i, j] = True 表示第 i 个 query 可以看第 j 个 key，
-                # 条件是 key 位置 <= query 位置。
-                #
-                # 例子：cached_len=4, q_len=2, kv_len=6
-                #   q_pos = [4, 5]
-                #   k_pos = [0, 1, 2, 3, 4, 5]
-                #   mask = [[T, T, T, T, T, F],
-                #           [T, T, T, T, T, T]]
-                q_pos = torch.arange(q_len, device=q.device) + cached_len #当前q
-                k_pos = torch.arange(kv_len, device=q.device)
-                mask = k_pos.unsqueeze(0) <= q_pos.unsqueeze(1)  # [q_len, kv_len]
-                #不同位置插入一维----改成正交，能看到k的位置<=q的逐项去取
-
-                # SDPA 的 bool mask：True = 参与 attention。
-                # unsqueeze(0).unsqueeze(0) 变成 [1, 1, q_len, kv_len]，
-                # 在 batch 维和 heads 维广播。---无掩码限制---都要做
-                out = F.scaled_dot_product_attention(
-                    q_b,
+                # chunked prefill：把 q 前补零到 kv_len，再用 is_causal。
+                q_pad = q_b.new_zeros(
+                    (1, q_b.size(1), kv_len, q_b.size(3))
+                )
+                q_pad[:, :, cached_len:, :] = q_b
+                out_pad = F.scaled_dot_product_attention(
+                    q_pad,
                     k_b,
                     v_b,
-                    attn_mask=mask.unsqueeze(0).unsqueeze(0),
+                    is_causal=True,
                     scale=head_dim**-0.5,
                 )
+                # 只取真实 query 对应的行
+                out = out_pad[:, :, cached_len:, :]
 
             # out: [1, Hq, q_len, D]
             # squeeze(0)      -> [Hq, q_len, D]---squeeze---挤压，缩维

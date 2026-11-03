@@ -148,7 +148,7 @@ class Engine:
         # forward 期间把 batch 挂到全局 Context 上，
         # AttentionLayer 在模型深处通过 get_global_ctx().batch 取它。
         with self.ctx.forward_batch(batch):
-            logits = self.model()  # [bs, vocab]//前向
+            logits = self.model()  # [bs, vocab]//前向---model是前向
             # 把batch信息挂载到ctx上之后，交给.model内部去调用
 
         # 推进每条请求的长度：
