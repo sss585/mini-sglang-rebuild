@@ -33,6 +33,7 @@ import torch
 
 from minisgl.core import Batch, SamplingParams
 
+from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .prefill import ChunkedReq, PrefillManager
@@ -54,6 +55,7 @@ class Scheduler:
         max_extend_tokens: int | None = None,
         eos_token_id: int | None = None,
         decode_first: bool | None = None,
+        cache_type: str | None = None,
     ) -> None:
         self.engine = engine
 
@@ -68,11 +70,15 @@ class Scheduler:
                 decode_first=(
                     False if decode_first is None else decode_first
                 ),
+                cache_type=(
+                    "radix" if cache_type is None else cache_type
+                ),
             )
         else:
             assert max_extend_tokens is None, "config 和 max_extend_tokens 只能传一个"
             assert eos_token_id is None, "config 和 eos_token_id 只能传一个"
             assert decode_first is None, "config 和 decode_first 只能传一个"
+            assert cache_type is None, "config 和 cache_type 只能传一个"
             # 接口兼容
 
         self.config = config
@@ -80,8 +86,18 @@ class Scheduler:
         self.table_manager = TableManager(
             engine.max_running_req, engine.page_table
         )
-        self.prefill_manager = PrefillManager(self.table_manager)
         self.decode_manager = DecodeManager(engine.page_size)
+        self.cache_manager = CacheManager(
+            num_pages=engine.num_pages,
+            page_size=engine.page_size,
+            page_table=engine.page_table,
+            cache_type=config.cache_type,
+        )
+        self.prefill_manager = PrefillManager(
+            self.cache_manager,
+            self.table_manager,
+            self.decode_manager,
+        )
 
         self._next_uid = 0
 
@@ -204,6 +220,10 @@ class Scheduler:
         if batch is None:
             return None
 
+        # 先给本步的新 token 分配 KV 页，并把页地址写进 page_table；
+        # prepare_batch 之后才能从 page_table 切出 out_loc。
+        self.cache_manager.allocate_paged(batch.reqs)
+
         self.prepare_batch(batch)
         sample_args = self.engine.sampler.prepare(batch)
 
@@ -237,7 +257,14 @@ class Scheduler:
                 # EOS 提前结束时，请求可能"长度还没用完"，
                 # 所以必须显式从 running 集合里移除。
                 self.decode_manager.remove_req(req)
+                # 把最后一段计算过的前缀插入缓存，并归还尾部页。
+                self.cache_manager.cache_req(req, finished=True)
                 self.table_manager.free(req.table_idx)
+            elif batch.is_prefill:
+                # prefill 刚结束：把 prompt 前缀插入缓存，
+                # 这样后续共享同一前缀的请求可以直接命中。
+                self.cache_manager.cache_req(req, finished=False)
+            # 逻辑PD复用，只在于req新长度的大小
 
             results.append((req.uid, token, finished))
 

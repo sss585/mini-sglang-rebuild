@@ -71,6 +71,7 @@ class Engine:
         page_size: int = 1,
         max_running_req: int = 4,
         max_seq_len: int = 64,
+        num_pages: int | None = None,
     ) -> None:
         # 一个进程只有一个全局 Context；测试里创建多个 Engine 前先清空。
         reset_global_ctx()
@@ -86,45 +87,45 @@ class Engine:
         self.max_running_req = max_running_req
         self.max_seq_len = max_seq_len
 
-        # 每个请求在 KV 池里占一段长度为 stride 的连续区域。
-        # stride 按页大小向上取整，保证不同请求不会共享一页
-        #（M3 用不到页的所有权，但这样和 M5 的分配粒度一致）。
-        self.stride = math.ceil(max_seq_len / page_size) * page_size
-                    #向上取整
+        # 每个请求最多需要多少页（只是容量估算，不代表预先分配）。
+        pages_per_req = math.ceil(max_seq_len / page_size)
+        default_pages = max_running_req * pages_per_req
+        self.num_pages = (
+            default_pages if num_pages is None else num_pages
+        )#没写就用估算的最大需要页数
+
+        assert self.num_pages >= 1
 
         # 多留 1 页给 dummy（M6 的 CUDA graph 需要一个永远有效的地址）。
-        self.num_pages = max_running_req * (self.stride // page_size) + 1
+        pool_pages = self.num_pages + 1 #pool中最大可能数量
+
+        # page_table 的列数要按页对齐：allocate_paged 会写到页边界，
+        # 如果 max_seq_len 不是 page_size 的倍数会越界。
+        aligned_seq_len = pages_per_req * page_size
+        # token长度，按页对齐
 
         ctx = Context(page_size=page_size)
         ctx.kv_cache = MHAKVCache(
             num_kv_heads=config.num_kv_heads,
             num_layers=config.num_layers,
             head_dim=config.head_dim,
-            num_pages=self.num_pages,
+            num_pages=pool_pages,
             page_size=page_size,
             dtype=dtype,
             device=device,
         )
         ctx.attn_backend = TorchRefBackend()
 
-        # 行 0..max_running_req-1 给真实请求；最后一行给 dummy。
+        # M5 起 page_table 不再预填：由 CacheManager 按需分配页并写入。
         page_table = torch.zeros(
-            (max_running_req + 1, max_seq_len),
+            (max_running_req + 1, aligned_seq_len),
             dtype=torch.int32,
             device=device,
-        )
-        for row in range(max_running_req):
-            start = row * self.stride
-            page_table[row] = torch.arange(#生成等差数列---标记位置
-                start,
-                start + max_seq_len,
-                dtype=torch.int32,
-                device=device,
-            )
+        )#表矩阵-- page_table大小不变，只想显存动态确定，可复用之前kv
 
-        # dummy 行全部指向池子最后一个位置；M3 不会用到它。---补位的统一交给它们一个有用地址·无所谓变化
-        page_table[max_running_req].fill_(self.num_pages * page_size - 1)
-        ctx.page_table = page_table
+        # dummy 行全部指向池子最后一个位置（dummy 页的最后一个槽位）。
+        page_table[max_running_req].fill_(pool_pages * page_size - 1)
+        ctx.page_table = page_table#最后一页填无效值留空
 
         set_global_ctx(ctx)
 

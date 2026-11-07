@@ -42,6 +42,10 @@ from minisgl.core import Batch, Req
 from .utils import PendingReq
 
 if TYPE_CHECKING:
+    from minisgl.kvcache import BaseCacheHandle
+
+    from .cache import CacheManager
+    from .decode import DecodeManager
     from .table import TableManager
 
 
@@ -64,46 +68,77 @@ class ChunkedReq(Req):
 
 @dataclass
 class PrefillAdder:
-    """按 token budget 往一个 Batch 里加请求。
+    """按 token budget 往一个 Batch 里加请求（M5 起带前缀匹配）。
 
     每次 `try_add_one` 只处理队首的一条 pending：
 
-    - 新请求：分配 table 行，从 cached_len=0 开始切；
-    - 续块请求：复用原来的 table 行，从上次的 cached_len 继续切。
+    - 新请求：匹配前缀 -> 锁 handle -> 分配 table 行 -> 切第一块；
+    - 续块请求：复用旧的 table 行 / handle，从 cached_len 继续切。
 
     返回 None 表示"这一轮加不下了"，调用方应停止。
     """
 
     token_budget: int
+    reserved_size: int
+    cache_manager: CacheManager
     table_manager: TableManager
 
-    def try_add_one(self, pending: PendingReq) -> Req | None:
-        if self.token_budget <= 0:
+    def _try_allocate_one(
+        self,
+        pending: PendingReq,
+    ) -> tuple[BaseCacheHandle, int] | None:
+        """为新请求匹配前缀、锁定、分配 table 行。
+
+        返回 None 表示资源不够（table 行 / KV 空间）。
+        """
+        if self.table_manager.available_size == 0:
             return None
 
-        # 这条请求已经 prefill 到哪了？
-        # - 第一次：cached_len = 0；
-        # - 续块：用上一块 ChunkedReq 的 cached_len（complete_one 已更新）。
-        cached_len = pending.chunked_req.cached_len if pending.chunked_req else 0
+        # 1. 先看能命中多长的前缀
+        handle = self.cache_manager.match_req(pending).cuda_handle
+        cached_len = handle.cached_len
+        extend_len = pending.input_len - cached_len
+        estimated_len = extend_len + pending.output_len
+
+        # 2. 新请求未来要用的 token + 已在运行的 decode 预留
+        #    必须能放进可用空间
+        if estimated_len + self.reserved_size > self.cache_manager.available_size:
+            return None
+
+        # 3. 锁住命中的前缀，防止使用期间被淘汰
+        self.cache_manager.lock(handle)
+        # 锁住后可用空间可能变小（protected 增加），再检查一次
+        if estimated_len + self.reserved_size > self.cache_manager.available_size:
+            self.cache_manager.unlock(handle)
+            return None
+
+        # 4. 分配 table 行，并把命中前缀的页地址复制进 page_table
+        table_idx = self.table_manager.allocate()
+        if cached_len > 0:
+            self.cache_manager.page_table[
+                table_idx, :cached_len
+            ] = handle.get_matched_indices()
+
+        return handle, table_idx
+
+    def _add_one_req(
+        self,
+        pending: PendingReq,
+        cache_handle: BaseCacheHandle,
+        table_idx: int,
+        cached_len: int,
+    ) -> Req:
+        """真正构造本步的 Req / ChunkedReq。"""
         remain_len = pending.input_len - cached_len
-        assert remain_len > 0, "pending 请求已经 prefill 完了，不应再被调度"
-
-        # 续块复用旧的 table 行；新请求才需要分配。
-        if pending.chunked_req is not None:
-            table_idx = pending.chunked_req.table_idx
-        else:
-            if self.table_manager.available_size == 0:
-                return None
-            table_idx = self.table_manager.allocate()
-
-        # 本块大小 = min(预算, 剩余 prompt)。
         chunk_size = min(self.token_budget, remain_len)
-        self.token_budget -= chunk_size
-
-        end = cached_len + chunk_size
-        is_chunked = end < pending.input_len
+        is_chunked = chunk_size < remain_len
         CLS = ChunkedReq if is_chunked else Req
 
+        self.token_budget -= chunk_size
+        # 这条请求未来还会占用 remain_len 个 prompt token + output_len 个生成 token
+        self.reserved_size += remain_len + pending.output_len
+
+        end = cached_len + chunk_size
         # input_ids 只保留到本块结束：
         #   device_len = len(input_ids) = end
         #   extend_len = end - cached_len = chunk_size
@@ -114,12 +149,41 @@ class PrefillAdder:
             output_len=pending.output_len,
             uid=pending.uid,
             sampling_params=pending.sampling_params,
+            cache_handle=cache_handle,
+        )
+
+    def try_add_one(self, pending: PendingReq) -> Req | None:
+        if self.token_budget <= 0:
+            return None
+
+        # 续块：不需要重新匹配，直接复用上一块的 handle / table 行
+        if pending.chunked_req is not None:
+            chunk = pending.chunked_req
+            assert chunk.cache_handle is not None
+            return self._add_one_req(
+                pending,
+                cache_handle=chunk.cache_handle,
+                table_idx=chunk.table_idx,
+                cached_len=chunk.cached_len,
+            )
+
+        resource = self._try_allocate_one(pending)
+        if resource is None:
+            return None
+        handle, table_idx = resource
+        return self._add_one_req(
+            pending,
+            cache_handle=handle,
+            table_idx=table_idx,
+            cached_len=handle.cached_len,
         )
 
 
 @dataclass
 class PrefillManager:
+    cache_manager: CacheManager
     table_manager: TableManager
+    decode_manager: DecodeManager
     pending_list: List[PendingReq] = field(default_factory=list)
 
     def add_one_req(self, pending_req: PendingReq) -> None:
@@ -139,7 +203,13 @@ class PrefillManager:
         if not self.pending_list:
             return None
 
-        adder = PrefillAdder(token_budget, self.table_manager)
+        adder = PrefillAdder(
+            token_budget=token_budget,
+            # 已经在 decode 的请求未来还要占的 KV 空间要预留出来
+            reserved_size=self.decode_manager.inflight_tokens,
+            cache_manager=self.cache_manager,
+            table_manager=self.table_manager,
+        )
         reqs: List[Req] = []
         # 本步被切成 chunk 的 pending：下一轮还要继续，放在队首。
         chunked_list: List[PendingReq] = []

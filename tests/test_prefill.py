@@ -16,21 +16,34 @@ from __future__ import annotations
 import torch
 
 from minisgl.core import SamplingParams
+from minisgl.scheduler.cache import CacheManager
+from minisgl.scheduler.decode import DecodeManager
 from minisgl.scheduler.prefill import ChunkedReq, PrefillManager
 from minisgl.scheduler.table import TableManager
 from minisgl.scheduler.utils import PendingReq
 
 
-def make_table_manager(max_running: int = 4, max_seq_len: int = 32) -> TableManager:
+def make_managers(max_running: int = 4, max_seq_len: int = 32):
+    """构造一套最小调度组件。
+
+    用 naive cache（永远不命中）隔离前缀复用，
+    这样测试只关注 chunk 切分本身。
+    """
     page_table = torch.zeros(
         (max_running + 1, max_seq_len), dtype=torch.int32
     )
-    for row in range(max_running):
-        start = row * max_seq_len
-        page_table[row] = torch.arange(
-            start, start + max_seq_len, dtype=torch.int32
-        )
-    return TableManager(max_running, page_table)
+    cache_manager = CacheManager(
+        num_pages=max_running * max_seq_len,
+        page_size=1,
+        page_table=page_table,
+        cache_type="naive",
+    )
+    table_manager = TableManager(max_running, page_table)
+    decode_manager = DecodeManager(page_size=1)
+    prefill_manager = PrefillManager(
+        cache_manager, table_manager, decode_manager
+    )
+    return prefill_manager, table_manager
 
 
 def make_pending(uid: int, length: int, max_tokens: int = 2) -> PendingReq:
@@ -61,8 +74,7 @@ def test_chunked_req_cannot_decode_or_append() -> None:
 
 
 def test_single_request_is_split_into_chunks() -> None:
-    table = make_table_manager()
-    manager = PrefillManager(table)
+    manager, table = make_managers()
     manager.add_one_req(make_pending(uid=0, length=10))
 
     # 第 1 块：token 0..3
@@ -100,8 +112,7 @@ def test_single_request_is_split_into_chunks() -> None:
 
 
 def test_budget_is_shared_by_multiple_requests() -> None:
-    table = make_table_manager()
-    manager = PrefillManager(table)
+    manager, table = make_managers()
     manager.add_one_req(make_pending(uid=0, length=6))
     manager.add_one_req(make_pending(uid=1, length=4))
 
@@ -131,8 +142,7 @@ def test_budget_is_shared_by_multiple_requests() -> None:
 
 
 def test_no_free_table_row_blocks_new_request() -> None:
-    table = make_table_manager(max_running=1)
-    manager = PrefillManager(table)
+    manager, table = make_managers(max_running=1)
     manager.add_one_req(make_pending(uid=0, length=2))
     manager.add_one_req(make_pending(uid=1, length=2))
 

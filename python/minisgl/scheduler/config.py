@@ -17,6 +17,10 @@ M3 的调度参数直接写在 `Scheduler.__init__` 里；M4 开始多起来
   - False（默认，原仓库行为）：prefill 优先；
   - True：running 请求优先 decode。
   两种策略各有取舍，M4 的口述题会讨论。
+
+- `cache_type`：前缀缓存实现。
+  - "radix"（默认）：Radix tree，支持共享前缀和 LRU 淘汰；
+  - "naive"：不复用前缀，作为对照 baseline。
 """
 
 from __future__ import annotations
@@ -29,9 +33,13 @@ class SchedulerConfig:
     max_extend_tokens: int = 8192
     eos_token_id: int | None = None
     decode_first: bool = False
+    cache_type: str = "radix"
 
     def __post_init__(self) -> None:
         assert self.max_extend_tokens > 0, "max_extend_tokens 必须为正数"
+        assert self.cache_type in ("radix", "naive"), (
+            f"Unknown cache_type: {self.cache_type}"
+        )
 
 
 __all__ = ["SchedulerConfig"]

@@ -11,7 +11,7 @@
 | M2 | KV cache + 分页 attention | 已完成 | 2026-10-28 | logits 逐位一致；page_size 1/16 输出一致 |
 | M3 | 批处理 + prefill/decode + 采样 | 已完成 | 2026-10-30 | batch == 逐条；greedy 与 M2 一致；采样可复现 |
 | M4 | 调度器 + chunked prefill | 已完成 | 2026-11-02 | chunked == 整段；短请求不被饿死；decode_first 生效 |
-| M5 | Radix cache | 未开始 | | |
+| M5 | Radix cache | 已完成 | 2026-11-03 | 前缀命中 cached_len>0；输出一致；淘汰不崩溃 |
 | M6 | Engine 完整化 + CUDA graph | 未开始 | | |
 | M7 | 多进程服务 | 未开始 | | |
 | M8 | Overlap scheduling | 未开始 | | |
@@ -107,3 +107,14 @@
 - 全部测试：activation / attention / base / config / core / embedding / kvcache / linear / norm / prefill / qwen3 / rotary / sample / scheduler / weight 均 ALL PASS
 - 已知简化：chunked attention 用“左补零 q + is_causal”保证数值一致（M6 换 FlashInfer）；无 CacheManager 预留、无混合 prefill+decode batch、无前缀复用
 - 遇到的问题：显式 bool mask 与 is_causal 触发不同 SDPA kernel，单层差 1e-5，28 层累积到 0.2656，第 6 个 token 分叉；改为补零 + is_causal 后 logits diff 恢复 0.0
+
+### M5（2026-11-03）
+
+- 实现：kvcache/radix_cache → kvcache/naive_cache → scheduler/cache → prefill 匹配/加锁 → scheduler 每步分配页与 cache_req → Engine 动态 page_table
+- 验收：`scripts/run_rebuild.sh tests/test_radix_cache.py`、`tests/test_cache_manager.py`、`tests/test_prefix_cache.py`
+  - 相同 prompt 的第二个请求命中 4 个 token，输出与单独运行一致
+  - 共享 5 token 前缀、不同后缀的请求命中；`page_size=16` 按页命中 16 个 token
+  - 容量不足触发淘汰，A 的前缀被清空，B 输出仍正确；radix 与 naive 输出一致
+- 全部测试：activation / attention / base / cache_manager / config / core / embedding / kvcache / linear / norm / prefill / prefix_cache / qwen3 / radix_cache / rotary / sample / scheduler / weight 均 ALL PASS
+- 已知简化：纯 PyTorch 前缀比较；无 token_pool、lazy free、abort、host cache；chunked 中间块只分配页、不插缓存
+- 遇到的问题：最后一个 prompt token 不能参与匹配（否则 extend_len=0）；页对齐（插入/匹配/回收都要按页）；尾部页和重复页必须分别释放；Engine 的 page_table 列数必须按页对齐
