@@ -400,6 +400,9 @@ python3 playground/c0_single_loop.py
 3. dummy req 和 dummy page 的作用？
 4. 为什么图捕获要按 `[1,2,4,8,...]` 这样的 batch size 列表做？
 
+> 2026-11-07 进度：`EngineConfig` / `Engine.from_config` / `GraphRunner` 基础设施已完成；
+> `torch_ref` 后端无法捕获 CUDA graph，真实图验收需要先接 FlashInfer（M10）。
+
 ---
 
 ## M7 多进程服务（3–4 天）

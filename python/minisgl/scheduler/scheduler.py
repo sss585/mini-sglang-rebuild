@@ -201,8 +201,7 @@ class Scheduler:
         # out_loc 本来就在 device 上，保持 int32，store_kv 会自己转 long。
         batch.out_loc = torch.cat(out_loc).to(device)
 
-        # M4 还没有 CUDA graph，padded 和真实请求相同。
-        batch.padded_reqs = batch.reqs
+        # padded_reqs 已由 Batch.__post_init__ 或 GraphRunner.pad_batch 设置。
 
         # attention backend 根据 batch 的形状生成 metadata。
         self.engine.ctx.attn_backend.prepare_metadata(batch)
@@ -219,6 +218,9 @@ class Scheduler:
         batch = self.schedule_next_batch()
         if batch is None:
             return None
+
+        # CUDA graph 需要把 batch 补到固定大小；图关闭时 padded_reqs=reqs。
+        self.engine.graph_runner.pad_batch(batch)
 
         # 先给本步的新 token 分配 KV 页，并把页地址写进 page_table；
         # prepare_batch 之后才能从 page_table 切出 out_loc。

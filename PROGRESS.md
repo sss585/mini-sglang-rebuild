@@ -12,7 +12,7 @@
 | M3 | 批处理 + prefill/decode + 采样 | 已完成 | 2026-10-30 | batch == 逐条；greedy 与 M2 一致；采样可复现 |
 | M4 | 调度器 + chunked prefill | 已完成 | 2026-11-02 | chunked == 整段；短请求不被饿死；decode_first 生效 |
 | M5 | Radix cache | 已完成 | 2026-11-03 | 前缀命中 cached_len>0；输出一致；淘汰不崩溃 |
-| M6 | Engine 完整化 + CUDA graph | 未开始 | | |
+| M6 | Engine 完整化 + CUDA graph | 部分完成 | 2026-11-07 | Engine.from_config/页数预算/GraphRunner 完成；torch_ref 不支持图捕获 |
 | M7 | 多进程服务 | 未开始 | | |
 | M8 | Overlap scheduling | 未开始 | | |
 | M9 | Tensor Parallel | 未开始 | | |
@@ -118,3 +118,15 @@
 - 全部测试：activation / attention / base / cache_manager / config / core / embedding / kvcache / linear / norm / prefill / prefix_cache / qwen3 / radix_cache / rotary / sample / scheduler / weight 均 ALL PASS
 - 已知简化：纯 PyTorch 前缀比较；无 token_pool、lazy free、abort、host cache；chunked 中间块只分配页、不插缓存
 - 遇到的问题：最后一个 prompt token 不能参与匹配（否则 extend_len=0）；页对齐（插入/匹配/回收都要按页）；尾部页和重复页必须分别释放；Engine 的 page_table 列数必须按页对齐
+
+### M6（2026-11-07，部分完成）
+
+- 实现：engine/config（EngineConfig）→ engine/engine（from_config、meta 初始化、权重加载、显存预算、dummy req/page、graph 分支）→ engine/graph（GraphCaptureBuffer/GraphRunner）→ attention/base（supports_cuda_graph）
+- 验收：`scripts/run_rebuild.sh tests/test_engine.py`、`tests/test_graph.py`
+  - num_pages 手算 = 28086，与 `_estimate_num_pages` 一致
+  - `Engine.from_config` 加载 Qwen3-0.6B，greedy 8 token 与 HF 一致
+  - dummy 行指向 dummy 页最后一个槽位
+  - torch_ref 后端下 GraphRunner 自动关闭，`pad_batch` 不改变真实请求
+- 全部测试：20 个文件 ALL PASS
+- 未完成：真实 CUDA graph 捕获。torch_ref 是 Python 循环 + 动态 shape + 变长 KV，无法在 replay 时用固定 kernel 参数表达；需要先接 FlashInfer（M10），把 `supports_cuda_graph` 设为 True 并实现三个 capture 接口。
+- 已知简化：无 TP/分布式、无 MoE、无 token_pool；`cuda_graph_max_bs=0` 与默认值输出一致（两者当前都关闭图）

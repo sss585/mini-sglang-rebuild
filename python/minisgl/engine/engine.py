@@ -1,4 +1,4 @@
-"""最小 Engine（M3）：持有模型、KV cache、page table 和 sampler。
+"""Engine：持有模型、KV cache、page table、sampler 和 graph runner。
 
 职责边界
 ========
@@ -6,24 +6,22 @@
 - Scheduler 负责"这一步要算哪些请求"（构造 Batch、填 input_ids/positions/out_loc）；
 - Engine 负责"把 Batch 真的算出来"（forward + complete_one + 采样）。
 
-M3 的 Engine 刻意很小：
+M6 的 Engine 可以：
 
-- 不做 CUDA graph（M6）；
-- 不做多进程/通信（M7/M9）；
-- 不负责调度策略，只提供 `forward_batch`。
+- 由 `Engine.from_config()` 自己读 HF config、meta 建模型、加载权重；
+- 按剩余显存计算 KV 页数；
+- 配置 page table / dummy page；
+- 可选地使用 GraphRunner（当前 torch_ref 后端不支持捕获，会自动关闭）。
 
 资源布局
 ========
 
-M3 还没有真正的页分配器，用"静态连续区域"代替：
+page_table 的行/列在启动时固定，但内容由 CacheManager 按需填写：
 
-    每个 table_idx 对应 KV 池里一段固定长度 stride 的区域
-    page_table[row, i] = row * stride + i
+    page_table[row, i] = 第 i 个 token 的 K/V 线性位置
 
-    stride = align_up(max_seq_len, page_size)
-
-这样不同请求的 token 不会写到同一个线性位置。
-M5 会把这里换成按需分配 + Radix cache。
+KV 池额外多分配 1 页给 dummy 请求。
+# 用于填充batch，token全部指向多分配的一页
 """
 
 from __future__ import annotations
@@ -34,9 +32,18 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from minisgl.attention import TorchRefBackend
-from minisgl.core import Batch, Context, reset_global_ctx, set_global_ctx
+from minisgl.core import (
+    Batch,
+    Context,
+    Req,
+    SamplingParams,
+    reset_global_ctx,
+    set_global_ctx,
+)
 from minisgl.kvcache import MHAKVCache
 
+from .config import EngineConfig
+from .graph import GraphRunner, get_free_memory
 from .sample import BatchSamplingArgs, Sampler
 
 if TYPE_CHECKING:
@@ -58,6 +65,44 @@ class ForwardOutput(NamedTuple):
     next_tokens_cpu: torch.Tensor
 
 
+def _free_memory(device: torch.device) -> int:
+    """同步 + 清缓存后，当前还能用的显存字节数。"""
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    return get_free_memory(device)
+
+
+def _estimate_num_pages(
+    config: EngineConfig,
+    free_before: int,
+    free_after: int,
+) -> int:
+    """按显存预算计算 KV 池页数。
+
+    available = memory_ratio * 加载模型前的空闲显存 - 模型本身占用
+    num_pages = available // 每页 KV 大小
+    """
+    model_config = config.model_config
+    cache_per_page = (
+        2  # K + V
+        * model_config.head_dim
+        * model_config.num_kv_heads
+        * config.page_size
+        * config.dtype.itemsize
+        * model_config.num_layers
+    )
+    model_memory = max(0, free_before - free_after)
+    available = int(config.memory_ratio * free_before) - model_memory
+    # 全部可用显存比例按全部算
+    num_pages = available // cache_per_page
+
+    assert num_pages > 1, (
+        "显存不够放下 KV cache："
+        f"available={available}, cache_per_page={cache_per_page}"
+    )
+    return num_pages
+
+
 class Engine:
     """单卡、单进程的最小推理引擎。"""
 
@@ -72,7 +117,14 @@ class Engine:
         max_running_req: int = 4,
         max_seq_len: int = 64,
         num_pages: int | None = None,
+        cuda_graph_bs: list[int] | None = None,
+        cuda_graph_max_bs: int | None = 0,
     ) -> None:
+        # torch.device("cuda") 没有 index；CUDA API 需要 cuda:0
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+#       获取显卡信息
+
         # 一个进程只有一个全局 Context；测试里创建多个 Engine 前先清空。
         reset_global_ctx()
 
@@ -134,6 +186,107 @@ class Engine:
         self.sampler = Sampler(device=device, vocab_size=config.vocab_size)
         #请求上下文状态/分页显存/采样器
 
+        # dummy 请求：CUDA graph 补齐 batch 时用；M6 先建好，图关闭时不会跑。
+        self.dummy_req = Req(
+            input_ids=torch.tensor([0], dtype=torch.long),
+            table_idx=max_running_req,
+            cached_len=0,
+            output_len=1,
+            uid=-1,
+            sampling_params=SamplingParams(),
+        )
+
+        graph_stream = (
+            torch.cuda.Stream(device=device)
+            if device.type == "cuda"
+            else None
+        )
+        free_memory = (
+            get_free_memory(device) if device.type == "cuda" else 0
+        )
+        self.graph_runner = GraphRunner(
+            stream=graph_stream,
+            device=device,
+            model=model,
+            attn_backend=ctx.attn_backend,
+            cuda_graph_bs=cuda_graph_bs,
+            cuda_graph_max_bs=cuda_graph_max_bs,
+            free_memory=free_memory,
+            max_seq_len=aligned_seq_len,
+            vocab_size=config.vocab_size,
+            dummy_req=self.dummy_req,
+            dtype=dtype,
+        )
+        # 图
+
+    @classmethod
+    def from_config(cls, config: EngineConfig) -> "Engine":
+        """按 EngineConfig 完成：建模型 -> 加载权重 -> 算页数 -> 建 Engine。"""
+        from minisgl.layers import set_rope_device
+        from minisgl.models import create_model, load_weight
+
+        device = config.device
+        if device.type == "cuda":
+            if device.index is None:
+                device = torch.device(
+                    "cuda", torch.cuda.current_device()
+                )
+            torch.cuda.set_device(device)
+        torch.manual_seed(42)#设定全局seed
+
+        # RoPE 缓存在 meta 设备下无法创建，必须先指定真实设备
+        set_rope_device(device)#必须建出两处空间
+        
+
+        free_before = (
+            _free_memory(device) if device.type == "cuda" else 0
+        )#清理后
+
+        old_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(config.dtype)#统一格式
+        try:
+            # meta 设备只建形状，不真正分配显存---只建骨架
+            with torch.device("meta"):
+                model = create_model(config.model_config)
+        finally:
+            torch.set_default_dtype(old_dtype)#恢复默认
+
+        model.load_state_dict(
+            dict(load_weight(config.model_path, device))
+        )
+
+        free_after = (
+            _free_memory(device) if device.type == "cuda" else 0
+        )
+        num_pages = (
+            config.num_pages
+            if config.num_pages is not None
+            else _estimate_num_pages(config, free_before, free_after)
+        )
+
+        max_seq_len = (
+            config.max_seq_len
+            if config.max_seq_len is not None
+            else config.max_position
+        )
+        max_seq_len = min(max_seq_len, num_pages * config.page_size)
+        assert max_seq_len >= 1, "KV cache 太小，放不下一个 token"
+
+        engine = cls(
+            model,
+            config.model_config,
+            device=device,
+            dtype=config.dtype,
+            page_size=config.page_size,
+            max_running_req=config.max_running_req,
+            max_seq_len=max_seq_len,
+            num_pages=num_pages,
+            cuda_graph_bs=config.cuda_graph_bs,
+            cuda_graph_max_bs=config.cuda_graph_max_bs,
+        )
+        engine.engine_config = config
+        return engine
+
     def forward_batch(
         self,
         batch: Batch,
@@ -148,9 +301,12 @@ class Engine:
         """
         # forward 期间把 batch 挂到全局 Context 上，
         # AttentionLayer 在模型深处通过 get_global_ctx().batch 取它。
-        with self.ctx.forward_batch(batch):
-            logits = self.model()  # [bs, vocab]//前向---model是前向
-            # 把batch信息挂载到ctx上之后，交给.model内部去调用
+        with self.ctx.forward_batch(batch):#判断是否batch 
+            if self.graph_runner.can_use_cuda_graph(batch):
+                logits = self.graph_runner.replay(batch)
+            else:
+                logits = self.model()  # [bs, vocab]//前向---model是前向
+                # 把batch信息挂载到ctx上之后，交给.model内部去调用
 
         # 推进每条请求的长度：
         #   cached_len = 旧 device_len

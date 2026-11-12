@@ -43,6 +43,11 @@ class BaseAttnMetadata(ABC):
 
 
 class BaseAttnBackend(ABC):
+    # 后端是否支持 CUDA graph 捕获。
+    # torch_ref 是 Python 循环 + 动态 shape，不支持；
+    # M10 接入 FlashInfer 后可以覆盖为 True。
+    supports_cuda_graph: bool = False
+
     @abstractmethod
     def forward(
         self,
