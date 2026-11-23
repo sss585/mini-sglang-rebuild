@@ -1,4 +1,4 @@
-"""page_table 行号管理（M3）。
+"""page_table 行号和 token_pool 管理（M8）。
 
 page_table 的每一行描述"一条请求的 token 在 KV 池里的线性位置"：
 
@@ -6,9 +6,9 @@ page_table 的每一行描述"一条请求的 token 在 KV 池里的线性位置
 
 一条请求活着的时候独占一行；结束后把行号还给 TableManager。
 
-M3 只管"行号"，不管"页"：
-- 行内位置在 Engine 初始化时就填好了（静态连续区域）；
-- M5 的 CacheManager 才会真正按页分配/回收 KV 池。
+TableManager 只管“行号”，页由 CacheManager 动态分配/共享/回收。
+M8 的 token_pool 保存输入与采样 token，和页表共用同一套行号，
+但不保存 KV 地址或 KV 数据。请求有 GPU 工作在途时不能提前归还行号。
 """
 
 from __future__ import annotations
@@ -22,6 +22,10 @@ class TableManager:
         # 用 list 当空闲行号池：allocate 从尾部取，free 放回去。
         self._free_slots = list(range(max_running_reqs))
         self.page_table = page_table
+        # overlap scheduling 的 GPU token pool：
+        # token_pool[row, pos] = 该请求第 pos 个 token（下一步的输入）
+        # 形状和 page_table 一致，dummy 行也保留。
+        self.token_pool = torch.zeros_like(page_table, dtype=torch.int32)
 
     @property
     def available_size(self) -> int:

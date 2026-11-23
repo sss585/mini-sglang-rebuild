@@ -13,8 +13,8 @@
 | M4 | 调度器 + chunked prefill | 已完成 | 2026-11-02 | chunked == 整段；短请求不被饿死；decode_first 生效 |
 | M5 | Radix cache | 已完成 | 2026-11-03 | 前缀命中 cached_len>0；输出一致；淘汰不崩溃 |
 | M6 | Engine 完整化 + CUDA graph | 部分完成 | 2026-11-07 | Engine.from_config/页数预算/GraphRunner 完成；torch_ref 不支持图捕获 |
-| M7 | 多进程服务 | 未开始 | | |
-| M8 | Overlap scheduling | 未开始 | | |
+| M7 | 多进程服务 | 已完成 | 2026-11-12 | 多进程 Service；SSE / shell；进程拓扑一致 |
+| M8 | Overlap scheduling | 已完成 | 2026-11-20 | 同步/overlap 两套 27 个测试通过；最终 decode 复测约 1.02× / 1.07× |
 | M9 | Tensor Parallel | 未开始 | | |
 | M10 | Kernel / MoE（选做） | 未开始 | | |
 
@@ -130,3 +130,29 @@
 - 全部测试：20 个文件 ALL PASS
 - 未完成：真实 CUDA graph 捕获。torch_ref 是 Python 循环 + 动态 shape + 变长 KV，无法在 replay 时用固定 kernel 参数表达；需要先接 FlashInfer（M10），把 `supports_cuda_graph` 设为 True 并实现三个 capture 接口。
 - 已知简化：无 TP/分布式、无 MoE、无 token_pool；`cuda_graph_max_bs=0` 与默认值输出一致（两者当前都关闭图）
+
+### M7（2026-11-12）
+
+- 实现：message（backend/tokenizer/frontend + 序列化）→ tokenizer/detokenize → utils/mp（ZMQ + msgpack）→ server/workers/service/api_server/launch → llm/llm（进程内）
+- 验收：`tests/test_message.py`、`tests/test_tokenizer.py`、`tests/test_llm.py`、`tests/test_service.py`、`tests/test_api.py`
+  - 进程内 LLM 输出 token/文本与 HF 一致
+  - 多进程 Service 非流式与流式输出一致
+  - OpenAI 兼容接口 `stream=false` 与 `stream=true` 一致
+  - shell 模式逐 token 输出
+- 全部测试：25 个文件 ALL PASS
+- 进程拓扑：frontend(Service) → tokenizer → scheduler → detokenizer → frontend
+- 已知简化：单 rank（无 TP/广播）、Abort 未真正取消、tokenizer 只有 1 个、请求用锁串行化、无 overlap scheduling
+- 遇到的问题：spawn 子进程需顶层函数；ZMQ bind/connect 顺序用 ack_queue 协调；tensor 序列化要 CPU + bytes；流式 UTF-8 用末尾 “�” hold；EOS 不进入输出
+
+### M8（2026-11-20 验收）
+
+- 实现：Engine 专用计算 stream、异步 D2H + event → TableManager.token_pool → Scheduler 提交/结果处理拆分、normal_loop / overlap_loop → 服务 worker 接入。
+- 接口：`run_step()` 保留同步单步语义；`run()` 和 scheduler worker 按环境变量选择主循环。`MINISGL_DISABLE_OVERLAP_SCHEDULING=1` 为同步基线。
+- 验收：默认 CUDA overlap 与强制同步模式各跑全套 27 个测试文件，均 ALL PASS；新增 `tests/test_overlap.py` 覆盖 EOS、chunk、页边界、重复请求和流水线排空；`tests/test_async_engine.py` 覆盖调用方立即释放 Batch 的跨 stream 生命周期。
+- 真实 decode 基准：5-token prompt，生成 24 token，仅计后 23 步 decode，交替各测 5 次取中位数，torch_ref / graph 关闭。
+  - 最终复测 bs=1：同步 744.40 ms / 30.90 token/s；overlap 729.20 ms / 31.54 token/s，1.021×。
+  - 最终复测 bs=4：同步 935.12 ms / 98.38 token/s；overlap 874.58 ms / 105.19 token/s，1.069×。
+  - 前次样本为 1.296× / 1.036×；噪声明显，不承诺稳定加速。所有轮次 greedy token MATCH；复现脚本 `scripts/benchmark_overlap.py`。
+- 页/行回收：EOS 后最多多算一步，丢弃额外 token，用 in-flight 计数延迟资源释放；额外检查 6 条不同生成长度的请求复用 2 个并发槽位，缓存自检通过。
+- 踩坑：临时 `out_slots` 跨 stream 使用但未声明生命周期，allocator 提前复用显存导致越界/token 分叉；`record_stream` 与事件分别保证生命周期和执行顺序。
+- 已知取舍：overlap 暂缓运行中请求的新前缀入树，结束排空后再插入；CUDA graph 仍未启用；HTTP 前端串行化未改；不承诺不同调度模式下随机采样逐 token 一致。细节和浏览顺序见 `notes/M8.md`。

@@ -245,6 +245,9 @@ class GraphRunner:
         self.buffer.copy_from(batch)
         #一个graph对应一个固定地址·，故每个batch本身就是串行，都要移到固定地址
         # 也可以多份图来并发
+        # 动态长度作为变量，每次运行时固定位置读取
+        # attention不记录，最后再用一张大图
+        
         self.attn_backend.prepare_for_replay(batch)
 
         graph = self.graph_map[batch.padded_size]

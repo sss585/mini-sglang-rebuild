@@ -75,8 +75,8 @@ scripts/run_rebuild.sh scripts/env_check.py
 | M4 | 调度器 + chunked prefill | 4 天 | ☑ |
 | M5 | Radix cache | 5 天 | ☑ |
 | M6 | Engine 完整化 + CUDA graph | 3 天 | ☐ |
-| M7 | 多进程服务 | 3–4 天 | ☐ |
-| M8 | Overlap scheduling | 2–3 天 | ☐ |
+| M7 | 多进程服务 | 3–4 天 | ☑ |
+| M8 | Overlap scheduling | 2–3 天 | ☑ |
 | M9 | Tensor Parallel（理解级） | 2–3 天 | ☐ |
 | M10 | Kernel / MoE（选做） | 选做 | ☐ |
 

@@ -1,4 +1,4 @@
-"""调度器：等待队列 + 运行队列 + chunked prefill（M4）。
+"""调度器：等待/运行队列、chunked prefill 和 overlap 流水线（M8）。
 
 一个 step 的完整流程
 ====================
@@ -23,15 +23,22 @@
 
 M4 的关键变化：prefill 可以分块。`ChunkedReq` 只代表当前这一块，
 它的 `can_decode` 恒为 False，所以不会被误加入 decode 队列。
+
+M8 将第 3、4 步拆成“提交”和“收尾”：normal_loop 立刻等本批结果，
+overlap_loop 先提交下一批再处理上一批结果。GPU token_pool 提供下一步输入，
+in-flight 计数保证 EOS 多算一步时，KV 页和 table 行不会被提前或重复释放。
+run_step 保留同步接口；run 和服务 worker 才选择主循环。
 """
 
 from __future__ import annotations
 
+import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
 import torch
 
-from minisgl.core import Batch, SamplingParams
+from minisgl.core import Batch, Req, SamplingParams
 
 from .cache import CacheManager
 from .config import SchedulerConfig
@@ -41,7 +48,17 @@ from .table import TableManager
 from .utils import PendingReq
 
 if TYPE_CHECKING:
-    from minisgl.engine import Engine
+    from minisgl.engine import Engine, ForwardOutput
+
+
+@dataclass
+class _InflightBatch:
+    """已经提交给 GPU、但还没处理结果的 batch。"""
+
+    batch: Batch
+    output: ForwardOutput
+    # 提交时（engine complete_one 之后）就确定“长度用完”的请求
+    finish_by_length: List[bool]
 
 
 class Scheduler:
@@ -101,6 +118,18 @@ class Scheduler:
 
         self._next_uid = 0
 
+        # overlap scheduling 状态
+        self.token_pool = self.table_manager.token_pool
+        self._pending: _InflightBatch | None = None
+        # 已提交、还没处理结果的 batch 数（每个 Req 一份计数）
+        self._inflight: Dict[Req, int] = {}
+        # 已经判定 finished、但还有 in-flight batch 没排空的请求
+        self._finished_reqs: set[Req] = set()
+        self.overlap_enabled = (
+            os.environ.get("MINISGL_DISABLE_OVERLAP_SCHEDULING", "0") != "1"
+            and engine.device.type == "cuda"
+        )
+
     # ------------------------------------------------------------------
     # 请求入口
     # ------------------------------------------------------------------
@@ -130,7 +159,11 @@ class Scheduler:
 
     @property
     def runnable(self) -> bool:
-        return self.prefill_manager.runnable or self.decode_manager.runnable
+        return (
+            self.prefill_manager.runnable
+            or self.decode_manager.runnable
+            or self._pending is not None
+        )
 
     # ------------------------------------------------------------------
     # 调度
@@ -163,21 +196,28 @@ class Scheduler:
 
         return self.decode_manager.schedule_next_batch()#兜底
 
-    def prepare_batch(self, batch: Batch) -> None:
+    def prepare_batch(
+        self,
+        batch: Batch,
+        wait_event: torch.cuda.Event | None = None,
+    ) -> None:
         """把 Req 状态翻译成本步的扁平张量。
 
-        对每条请求，本步要算的 token 永远是：
+        输入 token 来自 GPU 上的 `token_pool`，而不是 CPU `req.input_ids`：
 
-            input_ids[cached_len : device_len]
+        - prefill / chunked：本步的 prompt token 从 CPU 拷进 token_pool；
+        - decode：token_pool 里已经有上一步采样出的 token。
 
-        - 完整 prefill：cached_len=0，整段 prompt；
-        - chunked prefill：cached_len>0，只算一块；
-        - decode：cached_len=device_len-1，只有最后 1 个 token。
-
-        所以三种情况可以共用同一段代码。
+        这样调度下一批时不需要等 CPU 侧把 token append 到 `req.input_ids`。
         """
         device = self.engine.device
         page_table = self.engine.page_table
+        token_pool = self.token_pool
+
+        # 上一步的 token_pool 写入在 engine stream 上；
+        # 父 stream 先等它，后面的 gather 才读得到新 token。
+        if wait_event is not None and device.type == "cuda":
+            torch.cuda.current_stream(device).wait_event(wait_event)
 
         input_ids: List[torch.Tensor] = []
         positions: List[torch.Tensor] = []
@@ -189,14 +229,22 @@ class Scheduler:
                 f"序列长度 {end} 超过 page_table 上限 {page_table.size(1)}"
             )
 
-            # 本步真正要计算的 token
-            input_ids.append(req.input_ids[start:end])
+            # prefill 的 token 来自 CPU prompt；decode 的已经在 token_pool 里
+            if batch.is_prefill:
+                token_pool[req.table_idx, start:end] = req.input_ids[
+                    start:end
+                ].to(device=device, dtype=torch.int32)
+
+            # 本步真正要计算的 token（GPU 侧）
+            input_ids.append(token_pool[req.table_idx, start:end])
             # RoPE 位置：必须是全局位置，chunked prefill 也同理
             positions.append(torch.arange(start, end, dtype=torch.long))
             # 这些 token 的 K/V 要写到池子的哪些线性位置
             out_loc.append(page_table[req.table_idx, start:end])
 
-        batch.input_ids = torch.cat(input_ids).to(device=device, dtype=torch.long)
+        batch.input_ids = torch.cat(input_ids).to(
+            device=device, dtype=torch.long
+        )
         batch.positions = torch.cat(positions).to(device)
         # out_loc 本来就在 device 上，保持 int32，store_kv 会自己转 long。
         batch.out_loc = torch.cat(out_loc).to(device)
@@ -209,12 +257,39 @@ class Scheduler:
     # ------------------------------------------------------------------
     # 执行一步
     # ------------------------------------------------------------------
-    def run_step(self) -> List[Tuple[int, int, bool]] | None:
-        """跑一个 step，返回 [(uid, next_token, finished), ...]。
+    def _make_out_slots(self, batch: Batch) -> torch.Tensor:
+        """计算本步采样出的 token 要写到 token_pool 的哪些位置。
 
-        返回 None 表示"没有可跑的 batch"。
-        返回空列表表示"跑了 batch，但本步全是 ChunkedReq，没有新 token"。
+        `req.device_len`（complete_one 之前）就是“下一个 token”的下标：
+
+        - prefill：prompt 长度 L -> 第一个新 token 存在 token_pool[L]
+        - decode ：当前长度 E -> 新 token 存在 token_pool[E]
+
+        ChunkedReq 不产生 token，写到 dummy 行。
         """
+        max_seq = self.token_pool.size(1)
+        dummy = self.engine.max_running_req * max_seq
+        slots: List[int] = []
+
+        for req in batch.reqs:
+            if isinstance(req, ChunkedReq):
+                slots.append(dummy)
+                continue
+            pos = req.device_len
+            if pos >= max_seq:
+                slots.append(dummy)
+            else:
+                slots.append(req.table_idx * max_seq + pos)
+
+        return torch.tensor(
+            slots, dtype=torch.long, device=self.token_pool.device
+        )
+
+    def _schedule_and_submit(
+        self,
+        wait_event: torch.cuda.Event | None = None,
+    ) -> _InflightBatch | None:
+        """调度一批 -> 准备输入 -> 异步提交给 GPU。"""
         batch = self.schedule_next_batch()
         if batch is None:
             return None
@@ -222,55 +297,153 @@ class Scheduler:
         # CUDA graph 需要把 batch 补到固定大小；图关闭时 padded_reqs=reqs。
         self.engine.graph_runner.pad_batch(batch)
 
-        # 先给本步的新 token 分配 KV 页，并把页地址写进 page_table；
-        # prepare_batch 之后才能从 page_table 切出 out_loc。
+        # 给本步的新 token 分配 KV 页，并写 page_table。
         self.cache_manager.allocate_paged(batch.reqs)
 
-        self.prepare_batch(batch)
+        self.prepare_batch(batch, wait_event=wait_event)
         sample_args = self.engine.sampler.prepare(batch)
+        out_slots = self._make_out_slots(batch)
 
         with torch.inference_mode():
-            output = self.engine.forward_batch(batch, sample_args)
+            output = self.engine.forward_batch_async(
+                batch,
+                sample_args,
+                token_pool=self.token_pool,
+                out_slots=out_slots,
+                wait_event=wait_event,
+            )
 
-        # 先让 decode manager 看到本步的请求：
-        # 刚 prefill 完、还能继续生成的新请求会在这里加入 running。
+        # engine 已经 complete_one；此时 can_decode 反映“本步生成完”的状态。
+        finish_by_length = [
+            False if isinstance(req, ChunkedReq) else (not req.can_decode)
+            for req in batch.reqs
+        ]
+
+        # 刚 prefill 完的请求加入 running；长度用完的移出。
+        # 注意：EOS 要等结果回来才知道，可能多算一步，后面用 finished_reqs 兜底。
         self.decode_manager.filter_reqs(batch.reqs)
 
-        results: List[Tuple[int, int, bool]] = []
-        next_tokens = output.next_tokens_cpu.tolist()
+        for req in batch.reqs:
+            if not isinstance(req, ChunkedReq):
+                self._inflight[req] = self._inflight.get(req, 0) + 1
 
-        for req, token in zip(batch.reqs, next_tokens):
-            # ChunkedReq 本步只是 prefill 一块：
-            # engine 虽然也采样了一个 token，但那是中间位置的结果，必须丢弃。
+        return _InflightBatch(batch, output, finish_by_length)
+
+    def _finalize_req(self, req: Req) -> None:
+        """真正释放一条已结束请求的资源，保证只释放一次。"""
+        # 用当前的 cached_len 插入缓存；如果是被“多算”的请求，
+        # input_ids 可能比 cached_len 短，cache 内部会按实际长度截断，
+        # 多出来的页会作为 tail 被释放。
+        self.cache_manager.cache_req(req, finished=True)
+        self.table_manager.free(req.table_idx)
+        self._finished_reqs.discard(req)
+        self._inflight.pop(req, None)
+
+    def _process_inflight(
+        self,
+        inflight: _InflightBatch,
+    ) -> List[Tuple[int, int, bool]]:
+        """等 GPU 结果，更新请求状态并返回本批的 token。"""
+        output = inflight.output
+        if output.copy_done_event is not None:
+            output.copy_done_event.synchronize()
+
+        batch = inflight.batch
+        next_tokens = output.next_tokens_cpu.tolist()
+        results: List[Tuple[int, int, bool]] = []
+
+        for req, token, finished_by_len in zip(
+            batch.reqs, next_tokens, inflight.finish_by_length
+        ):
             if isinstance(req, ChunkedReq):
+                # 中间块不采样、不追加
+                continue
+
+            remaining = self._inflight.get(req, 1) - 1
+            if remaining <= 0:
+                self._inflight.pop(req, None)
+            else:
+                self._inflight[req] = remaining
+
+            if req in self._finished_reqs:
+                # 这条请求在更早的 batch 已经结束；本步是为它“多算”的一步。
+                # token 丢弃；等所有 in-flight batch 排空后统一释放资源。
+                if remaining == 0:
+                    self._finalize_req(req)
                 continue
 
             token = int(token)
             req.append_host(torch.tensor([token], dtype=torch.long))
 
-            finished = not req.can_decode
-            if (
+            eos_finished = (
                 not req.sampling_params.ignore_eos
                 and self.config.eos_token_id is not None
-            ):
-                finished = finished or token == self.config.eos_token_id
+                and token == self.config.eos_token_id
+            )
+            finished = bool(finished_by_len or eos_finished)
 
             if finished:
-                # EOS 提前结束时，请求可能"长度还没用完"，
-                # 所以必须显式从 running 集合里移除。
                 self.decode_manager.remove_req(req)
-                # 把最后一段计算过的前缀插入缓存，并归还尾部页。
-                self.cache_manager.cache_req(req, finished=True)
-                self.table_manager.free(req.table_idx)
-            elif batch.is_prefill:
-                # prefill 刚结束：把 prompt 前缀插入缓存，
-                # 这样后续共享同一前缀的请求可以直接命中。
+                self._finished_reqs.add(req)
+                # 如果还有已经提交的 batch 包含它，等那些 batch 处理完再释放，
+                # 避免 table 行/页被重复 free。
+                if remaining == 0:
+                    self._finalize_req(req)
+            elif batch.is_prefill and not self.overlap_enabled:
+                # 非 overlap 模式：prefill 结束后立刻把前缀插入缓存。
+                #
+                # overlap 模式下先不插：下一批可能已经在 GPU 上使用这条请求的
+                # page_table；此时插入前缀可能释放/改写仍被 in-flight batch
+                # 使用的页，造成 use-after-free。等请求结束、in-flight 排空后
+                # 在 _finalize_req 里统一插入。
                 self.cache_manager.cache_req(req, finished=False)
-            # 逻辑PD复用，只在于req新长度的大小
 
             results.append((req.uid, token, finished))
 
         return results
+
+    def normal_loop(self) -> List[Tuple[int, int, bool]] | None:
+        """同步路径：提交后立刻等结果（对照 baseline）。"""
+        inflight = self._schedule_and_submit()
+        if inflight is None:
+            return None
+        return self._process_inflight(inflight)
+
+    def overlap_loop(self) -> List[Tuple[int, int, bool]] | None:
+        """重叠路径：GPU 算本批时，CPU 调度下一批并处理上一批结果。"""
+        if self._pending is None:
+            inflight = self._schedule_and_submit()
+            if inflight is None:
+                return None
+            # 本步只是提交，还没有 token；下一次 run_step 再处理结果
+            self._pending = inflight
+            return []
+
+        prev = self._pending
+        self._pending = None
+
+        # 先提交下一批：它和 prev 在同一个 engine stream 上排队，
+        # GPU 跑 prev 时，CPU 完成调度/准备；下一批随后执行。
+        next_inflight = self._schedule_and_submit(
+            wait_event=prev.output.copy_done_event
+        )
+
+        # prev 的结果现在已经可以读了；这一步的 CPU 处理和下一批 GPU 重叠。
+        results = self._process_inflight(prev)
+        self._pending = next_inflight
+        return results
+
+    def run_step(self) -> List[Tuple[int, int, bool]] | None:
+        """跑一个 step，返回 [(uid, next_token, finished), ...]。
+
+        返回 None 表示"没有可跑的 batch"。
+        返回空列表表示"只推进了 chunked prefill，本步没有新 token"。
+
+        保留 M3–M7 的同步单步接口；批量 run() 和服务 worker
+        才使用下面两种主循环。调用者不能在流水线有待处理结果时混用。
+        """
+        assert self._pending is None, "先排空 overlap_loop，再调用 run_step"
+        return self.normal_loop()
 
     def run(self, max_steps: int = 10000) -> Dict[int, List[int]]:
         """一直跑到所有请求结束，返回 uid -> 生成的 token 列表。"""
@@ -280,7 +453,9 @@ class Scheduler:
             if not self.runnable:
                 break
 
-            step = self.run_step()
+            step = (
+                self.overlap_loop() if self.overlap_enabled else self.normal_loop()
+            )
             if step is None:
                 raise RuntimeError(
                     "调度卡住：有等待请求但没有可用的 table 行 / 预算"

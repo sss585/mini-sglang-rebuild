@@ -27,6 +27,7 @@ KV 池额外多分配 1 页给 dummy 请求。
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -55,14 +56,16 @@ class ForwardOutput(NamedTuple):
     """一次 forward + sampling 的输出。
 
     - next_tokens_gpu：留在 GPU 上，下一步可以直接用；
-    - next_tokens_cpu：拷回 CPU，调度器用它更新请求状态。
-
-    原仓库还有一个 copy_done_event（overlap scheduling 用），
-    M8 做重叠调度时再加。
+    - next_tokens_cpu：pinned CPU 结果，异步调用者须先等 event 再读取；
+    - copy_done_event：GPU token_pool 写入和 D2H 完成事件，CPU 路径为 None。
+                                        设备到主机
+    forward_batch() 会等待事件，forward_batch_async() 把等待留给调度器。
     """
 
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
+    # overlap scheduling 用：D2H 拷贝完成、token_pool 写入完成
+    copy_done_event: torch.cuda.Event | None = None
 
 
 def _free_memory(device: torch.device) -> int:
@@ -196,7 +199,8 @@ class Engine:
             sampling_params=SamplingParams(),
         )
 
-        graph_stream = (
+        # 计算 stream：forward/采样/D2H 都放在这里，和调度 CPU 侧重叠
+        self.stream = (
             torch.cuda.Stream(device=device)
             if device.type == "cuda"
             else None
@@ -205,7 +209,7 @@ class Engine:
             get_free_memory(device) if device.type == "cuda" else 0
         )
         self.graph_runner = GraphRunner(
-            stream=graph_stream,
+            stream=self.stream,
             device=device,
             model=model,
             attn_backend=ctx.attn_backend,
@@ -287,40 +291,104 @@ class Engine:
         engine.engine_config = config
         return engine
 
+    def forward_batch_async(
+        self,
+        batch: Batch,
+        args: BatchSamplingArgs,
+        *,
+        token_pool: torch.Tensor | None = None,
+        out_slots: torch.Tensor | None = None,
+        wait_event: torch.cuda.Event | None = None,
+    ) -> ForwardOutput:
+        """提交 forward、采样与异步拷贝，不在返回前同步读取 CPU 结果。
+
+        Python forward 本身仍会执行；其中可能有后端内部的隐式同步。
+        这里的“异步”不是保证函数零等待，而是把结果等待延后到 event。
+
+        - `token_pool` + `out_slots`：把采样出的 token 写到 GPU token pool，
+          下一步调度不再依赖 CPU 侧 `req.input_ids`；
+        - `wait_event`：在计算 stream 上等上一次的 token pool 写入完成；
+        - 返回值里的 `copy_done_event` 在 D2H 拷贝完成后触发。
+        """
+        use_cuda = self.device.type == "cuda"
+        parent_stream = (
+            torch.cuda.current_stream(self.device) if use_cuda else None
+        )
+
+        if use_cuda:
+            assert self.stream is not None
+            # 本 batch 的输入/页表是在父 stream 上准备的，先让计算 stream 等它
+            self.stream.wait_stream(parent_stream)
+            if wait_event is not None:
+                self.stream.wait_event(wait_event)
+            # wait_stream 只保证计算顺序，不保证张量内存的寿命。
+            # 所有跨 stream 输入都要通知 allocator 延后复用，不能要求
+            # 调用方在异步返回后仍持有 Batch / 参数 / 索引的 Python 引用。
+            # 当前 torch_ref metadata 的张量字段是 last_indices；其余为列表/标量。
+            inputs = (
+                batch.input_ids, batch.positions, batch.out_loc,
+                *vars(batch.attn_metadata).values(),
+                token_pool, out_slots, args.temperatures, args.top_k, args.top_p,
+            )
+            for tensor in inputs:
+                if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                    tensor.record_stream(self.stream)
+            stream_ctx = torch.cuda.stream(self.stream)
+        else:
+            stream_ctx = nullcontext()
+
+        with stream_ctx:
+            # forward 期间把 batch 挂到全局 Context 上，
+            # AttentionLayer 通过 get_global_ctx().batch 取 positions 等。
+            with self.ctx.forward_batch(batch):
+                if self.graph_runner.can_use_cuda_graph(batch):
+                    logits = self.graph_runner.replay(batch)
+                else:
+                    logits = self.model()
+
+            # 推进长度：cached_len = 旧 device_len, device_len += 1
+            for req in batch.reqs:
+                req.complete_one()
+
+            next_tokens_gpu = self.sampler.sample(
+                logits[: batch.size], args
+            ).to(torch.int32)
+
+            # 关键：把下一步 decode 的输入 token 写回 GPU token pool。
+            # 调度器之后直接从 token pool 取输入，不需要等 CPU 结果。
+            if token_pool is not None and out_slots is not None:
+                token_pool.view(-1)[out_slots] = next_tokens_gpu
+
+            if use_cuda:
+                next_tokens_cpu = torch.empty(
+                    next_tokens_gpu.shape,
+                    dtype=torch.int32,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                next_tokens_cpu.copy_(
+                    next_tokens_gpu, non_blocking=True
+                )
+                copy_done_event = torch.cuda.Event()
+                copy_done_event.record(self.stream)
+            else:
+                next_tokens_cpu = next_tokens_gpu.cpu()
+                copy_done_event = None
+
+        return ForwardOutput(
+            next_tokens_gpu, next_tokens_cpu, copy_done_event
+        )
+
     def forward_batch(
         self,
         batch: Batch,
         args: BatchSamplingArgs,
     ) -> ForwardOutput:
-        """计算一个 batch，采样出每条请求的下一个 token。
-
-        调用前提（由 Scheduler.prepare_batch 保证）：
-
-        - batch.input_ids / positions / out_loc 已经填好；
-        - batch.attn_metadata 已经由 attention backend 准备好。
-        """
-        # forward 期间把 batch 挂到全局 Context 上，
-        # AttentionLayer 在模型深处通过 get_global_ctx().batch 取它。
-        with self.ctx.forward_batch(batch):#判断是否batch 
-            if self.graph_runner.can_use_cuda_graph(batch):
-                logits = self.graph_runner.replay(batch)
-            else:
-                logits = self.model()  # [bs, vocab]//前向---model是前向
-                # 把batch信息挂载到ctx上之后，交给.model内部去调用
-
-        # 推进每条请求的长度：
-        #   cached_len = 旧 device_len
-        #   device_len += 1
-        # 这里只是"预留"下一个 token 的位置，token 本身由 Scheduler
-        # 拿到采样结果后 append_host 追加。
-        for req in batch.reqs:
-            req.complete_one()  #完成，前进一步
-
-        next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(
-            torch.int32
-        )#改变token序号格式---返回token选择的下标
-        next_tokens_cpu = next_tokens_gpu.cpu()
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu)
+        """同步版本：提交后等 GPU 完成，返回可读的 CPU token。"""
+        output = self.forward_batch_async(batch, args)
+        if output.copy_done_event is not None:
+            output.copy_done_event.synchronize()
+        return output
 
 
 __all__ = ["Engine", "ForwardOutput"]
