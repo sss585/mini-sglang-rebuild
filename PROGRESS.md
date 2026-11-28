@@ -15,7 +15,7 @@
 | M6 | Engine 完整化 + CUDA graph | 部分完成 | 2026-11-07 | Engine.from_config/页数预算/GraphRunner 完成；torch_ref 不支持图捕获 |
 | M7 | 多进程服务 | 已完成 | 2026-11-12 | 多进程 Service；SSE / shell；进程拓扑一致 |
 | M8 | Overlap scheduling | 已完成 | 2026-11-20 | 同步/overlap 两套 27 个测试通过；最终 decode 复测约 1.02× / 1.07× |
-| M9 | Tensor Parallel | 未开始 | | |
+| M9 | Tensor Parallel（理解级） | 已完成 | 2026-11-27 | TP=1 单卡回归；CPU Gloo 两 rank 数学对齐；NCCL 多 GPU 未实测 |
 | M10 | Kernel / MoE（选做） | 未开始 | | |
 
 ### 可选支线：控制面（纯 Python，暂停）
@@ -156,3 +156,15 @@
 - 页/行回收：EOS 后最多多算一步，丢弃额外 token，用 in-flight 计数延迟资源释放；额外检查 6 条不同生成长度的请求复用 2 个并发槽位，缓存自检通过。
 - 踩坑：临时 `out_slots` 跨 stream 使用但未声明生命周期，allocator 提前复用显存导致越界/token 分叉；`record_stream` 与事件分别保证生命周期和执行顺序。
 - 已知取舍：overlap 暂缓运行中请求的新前缀入树，结束排空后再插入；CUDA graph 仍未启用；HTTP 前端串行化未改；不承诺不同调度模式下随机采样逐 token 一致。细节和浏览顺序见 `notes/M8.md`。
+
+### M9（2026-11-27，理解级）
+
+- 实现：distributed/info + impl（布局、SUM/MIN、gather、broadcast）→ utils/mp（显式进程组生命周期）→ 并行 linear / embedding → 原始 HF 权重先分片再融合 → Qwen3 本地 heads → Engine 本地 KV、全组页数 MIN、rank0 采样广播。
+- 新增 `tests/test_distributed.py`、`tests/test_tensor_parallel.py`、`tests/test_tp_engine.py`：无进程组 tp=1；Gloo world_size=1/2；QKV/gate_up/row 权重重组；GQA KV 复制；vocab=7 补齐裁剪；row bias；tied/untied。
+- tiny Qwen3 fp32：两层、Q=4、KV=1/2、TP=2，与 HF / TP=1 的 prefill、逐步 decode logits 对齐；故意设置不同 rank RNG 种子后，采样 token 仍与 rank0 / TP=1 一致。
+- 完整回归：独立审查修复后，默认调度与 `MINISGL_DISABLE_OVERLAP_SCHEDULING=1` 重新各跑 30 个 `tests/test_*.py` 脚本，共 60/60 ALL PASS，完整命令退出码 0；`test_overlap.py` 内部仍显式覆盖两种循环。
+- 真实 Qwen3-0.6B 单 GPU tp=1：bf16 logits `max |diff| = 0.0000`；8 个 greedy token 为 `[12095, 13, 576, 6722, 315, 9625, 374, 1083]`，与 HF 一致；page_size=1/16 一致。M7 Service / API 与 M8 异步生命周期测试继续通过。
+- 回归发现并修复：Engine 新增布局校验最初要求所有 callable 都有 `_tp_info`，破坏 M8 EchoModel 测试；普通 callable 按单 rank 复制模型处理，分片模型仍检查布局。
+- 独立审查发现并修复：公开 `Engine(...)` 也能接收分片模型，但最初只有工厂协调页数，可能导致 rank 间容量不同、请求准入分歧与集合通信挂起；补直接构造器双 rank 回归，亲见 RED→GREEN，所有入口均协调页数。
+- 验证边界：只有 CPU Gloo 真双进程，没有双 GPU 硬件，因此不声称 NCCL、多 GPU overlap 或 TP 性能已验证。Service 仍为单 rank 启动；调用方需自行启动 rank 并协调相同请求/批次；自动 KV 显存预算依赖 CUDA。
+- 学习笔记：`notes/M9.md`，含阅读顺序、切分轴图、通信位置、GQA 复制示例和四道口述题。M6 真实 CUDA graph 遗留不变；未开始 M10。

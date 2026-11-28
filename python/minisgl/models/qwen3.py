@@ -21,7 +21,10 @@ from minisgl.core import get_global_ctx
 from minisgl.layers import (
     AttentionLayer,
     BaseOP,
-    LinearReplicated,
+    LinearColParallelMerged,
+    LinearRowParallel,
+    LinearQKVMerged,
+    LinearOProj,
     OPList,
     ParallelLMHead,
     RMSNorm,
@@ -40,19 +43,19 @@ class Qwen3Attention(BaseOP):
     """QKV 投影 + QK-Norm + RoPE + attention 后端。"""
 
     def __init__(self, config: ModelConfig, layer_id: int) -> None:
-        self.q_size = config.num_qo_heads * config.head_dim
-        self.kv_size = config.num_kv_heads * config.head_dim
-
-        # QKV 融合成一个 Linear：
-        #   [hidden] -> [q_size + k_size + v_size]
-        # 权重来自 load_weight 里 q/k/v 的拼接。
-        self.qkv_proj = LinearReplicated(
+        # 每个 rank 只计算自己的 Q heads，KV 按 GQA 布局切分或复制。
+        self.qkv_proj = LinearQKVMerged(
             config.hidden_size,
-            self.q_size + 2 * self.kv_size,
+            head_dim=config.head_dim,
+            num_qo_heads=config.num_qo_heads,
+            num_kv_heads=config.num_kv_heads,
             has_bias=False,
         )
-        self.o_proj = LinearReplicated(
-            self.q_size,
+        self.q_size = self.qkv_proj.q_size
+        self.kv_size = self.qkv_proj.kv_size
+        # 输入是本地 attention 输出；row parallel 求和后恢复完整 hidden。
+        self.o_proj = LinearOProj(
+            config.num_qo_heads * config.head_dim,
             config.hidden_size,
             has_bias=False,
         )
@@ -65,8 +68,8 @@ class Qwen3Attention(BaseOP):
 
         self.attn = AttentionLayer(
             layer_id=layer_id,
-            num_qo_heads=config.num_qo_heads,
-            num_kv_heads=config.num_kv_heads,
+            num_qo_heads=self.qkv_proj.num_qo_heads,
+            num_kv_heads=self.qkv_proj.num_kv_heads,
             head_dim=config.head_dim,
             rotary_config=config.rotary_config,
             q_norm=self.q_norm,
@@ -84,12 +87,12 @@ class Qwen3MLP(BaseOP):
     """SwiGLU FFN：down_proj(silu(gate_proj(x)) * up_proj(x))。"""
 
     def __init__(self, config: ModelConfig) -> None:
-        self.gate_up_proj = LinearReplicated(
+        self.gate_up_proj = LinearColParallelMerged(
             config.hidden_size,
-            2 * config.intermediate_size,
+            [config.intermediate_size, config.intermediate_size],
             has_bias=False,
         )
-        self.down_proj = LinearReplicated(
+        self.down_proj = LinearRowParallel(
             config.intermediate_size,
             config.hidden_size,
             has_bias=False,
@@ -157,6 +160,9 @@ class Qwen3ForCausalLM(BaseLLMModel):
     """
 
     def __init__(self, config: ModelConfig) -> None:
+        from minisgl.distributed import get_distributed_info
+        # 保存构造时布局，Engine 拒绝把旧模型放进另一套 TP 配置。
+        self._tp_info = get_distributed_info()
         self.model = Qwen3Model(config)
         self.lm_head = ParallelLMHead(
             num_embeddings=config.vocab_size,

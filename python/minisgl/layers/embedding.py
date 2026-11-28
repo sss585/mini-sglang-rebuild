@@ -19,24 +19,34 @@ from minisgl.layers.base import BaseOP, _join
 
 
 class VocabParallelEmbedding(BaseOP):
-    """词表 embedding。
+    """按词表维分片：各 rank 查自己的区间，区间外输出零，再求和。
 
-    M1 只有 tp=1，所以权重是完整的 [num_embeddings, embedding_dim]。
-    M9 做 Tensor Parallel 时，会把它按词表切分到各 rank，
-    并在 forward 里做 all_reduce（见原仓库的同名类）。
+    词表不足整除时每个 rank 都分配 ceil(vocab/TP) 行，尾部补零。
+    all-gather logits 后必须裁掉补齐行，避免采到不存在的 token。
     """
 
     def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+        from minisgl.distributed import get_distributed_info
+        info = get_distributed_info()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
-        # 占位张量；随后会被 load_state_dict 换成 checkpoint 里的真实权重。
-        self.weight = torch.empty(num_embeddings, embedding_dim)
+        self.local_vocab_size = (num_embeddings + info.tp_size - 1) // info.tp_size
+        self.vocab_start = info.tp_rank * self.local_vocab_size
+        self.vocab_end = min(num_embeddings, self.vocab_start + self.local_vocab_size)
+        # 加载器提供已经切好、补齐的本地分片。
+        self.weight = torch.empty(self.local_vocab_size, embedding_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """x: 任意形状的整数 token id，输出形状 x.shape + [embedding_dim]。"""
-        # F.embedding 要求索引是 int64；token pool 里可能是 int32，这里统一转一下。
-        # M1 每个序列只有几个 token，这点转换成本可以忽略。
-        return F.embedding(x.long(), self.weight)
+        """x: 全局 token ID，输出仍是完整 hidden，所有 rank 相同。"""
+        from minisgl.distributed import all_reduce, get_distributed_info
+        if get_distributed_info().tp_size == 1:
+            return F.embedding(x.long(), self.weight)
+        mask = (x >= self.vocab_start) & (x < self.vocab_end)
+        # 区间外不能拿负数/过大下标查表，先安全映射到本地第 0 行。
+        local_ids = torch.where(mask, x - self.vocab_start, 0).long()
+        out = F.embedding(local_ids, self.weight)
+        out = out * mask.unsqueeze(-1).to(out.dtype)
+        return all_reduce(out)
 
 
 class ParallelLMHead(VocabParallelEmbedding):
@@ -58,7 +68,7 @@ class ParallelLMHead(VocabParallelEmbedding):
     ) -> None:
         super().__init__(num_embeddings, embedding_dim)
 
-        self.bias = torch.empty(num_embeddings) if bias else None
+        self.bias = torch.empty(self.local_vocab_size) if bias else None
         self.tied_embedding = tied_embedding
 
         # 两个参数必须同时成立或同时不成立，避免出现"说好共享却没有对象"
@@ -104,5 +114,8 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # 共享模式用 embedding 的权重；独立模式用自己的权重
+        from minisgl.distributed import all_gather
         module = self.tied_embedding or self
-        return F.linear(x, module.weight, self.bias)
+        local_logits = F.linear(x, module.weight, self.bias)
+        # 每个 rank 得到完整词表，保持 Sampler 接口不变；裁掉补齐词表。
+        return all_gather(local_logits, dim=-1)[..., :self.num_embeddings]

@@ -7,7 +7,10 @@ from .activation import gelu_and_mul, silu_and_mul
 from .attention import AttentionLayer
 from .base import BaseOP, OPList, StateLessOP
 from .embedding import ParallelLMHead, VocabParallelEmbedding
-from .linear import LinearReplicated
+from .linear import (
+    LinearReplicated, LinearColParallelMerged, LinearRowParallel,
+    LinearQKVMerged, LinearOProj,
+)
 from .norm import RMSNorm
 from .rotary import RotaryEmbedding, get_rope, set_rope_device
 
@@ -24,5 +27,9 @@ __all__ = [
     "VocabParallelEmbedding",
     "ParallelLMHead",
     "LinearReplicated",
+    "LinearColParallelMerged",
+    "LinearRowParallel",
+    "LinearQKVMerged",
+    "LinearOProj",
     "AttentionLayer",
 ]

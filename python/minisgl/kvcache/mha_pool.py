@@ -38,8 +38,8 @@ from minisgl.kvcache.base import BaseKVCachePool
 class MHAKVCache(BaseKVCachePool):
     """按层存放 K/V 的分页池。
 
-    M1/M2 是 tp=1，所以 num_kv_heads 不切分。
-    M9 做 Tensor Parallel 时，会按 rank 切分 KV heads（原仓库用 local_kv_heads）。
+    num_kv_heads 是本 rank 的头数，由 Engine 按 TP 布局传入。
+    KV heads < TP 时按组复制，每 rank 仍至少保存一个 head。
     """
 
     def __init__(

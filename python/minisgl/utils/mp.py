@@ -87,7 +87,49 @@ class ZmqPullQueue(Generic[T]):
         self.context.term()
 
 
+# M9：ZMQ 负责请求消息；torch.distributed 负责模型张量的集合通信。
+# 两者不是同一条通信通道。仅销毁本模块自己创建的进程组。
+_owns_process_group = False
+
+
+def init_distributed(info, *, init_method: str, backend: str = "gloo") -> None:
+    """调用方先设置当前 CUDA 设备，再用 NCCL 初始化；CPU 测试使用 Gloo。
+
+    init_method 可以是 file:///... 或 env://。每个 rank 都必须调用，
+    并传入一致的 tp_size、互不重复的 tp_rank。
+    """
+    from datetime import timedelta
+    import torch.distributed as dist
+    from minisgl.distributed import set_distributed_info, validate_process_group
+
+    global _owns_process_group
+    if dist.is_initialized():
+        validate_process_group(info)
+    else:
+        dist.init_process_group(
+            backend=backend, init_method=init_method,
+            rank=info.tp_rank, world_size=info.tp_size,
+            timeout=timedelta(seconds=60),
+        )
+        _owns_process_group = True
+    set_distributed_info(info)
+
+
+def destroy_distributed() -> None:
+    """归还自己拥有的通信资源；外部建立的组仍由外部负责销毁。"""
+    import torch.distributed as dist
+    from minisgl.distributed import DistributedInfo, set_distributed_info
+
+    global _owns_process_group
+    if _owns_process_group and dist.is_initialized():
+        dist.destroy_process_group()
+    _owns_process_group = False
+    set_distributed_info(DistributedInfo())
+
+
 __all__ = [
+    "init_distributed",
+    "destroy_distributed",
     "ZmqPushQueue",
     "ZmqPullQueue",
     "pack_message",

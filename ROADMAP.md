@@ -15,7 +15,7 @@
 
 **非目标**
 
-- 不在本机做多卡 TP 实验：代码要写、`tp=1` 要跑通，`tp>1` 只读代码。
+- 不在本机做多 GPU TP 实验：代码要写、`tp=1` 要跑通；`tp>1` 用 CPU Gloo 验证通信与数学，不代替多 GPU 验收。
 - 不从零实现 FlashAttention / FlashInfer：先写 PyTorch 参考实现，再换库。
 - 不追求与原仓库逐字节相同的性能：先正确，再优化。
 
@@ -77,7 +77,7 @@ scripts/run_rebuild.sh scripts/env_check.py
 | M6 | Engine 完整化 + CUDA graph | 3 天 | ☐ |
 | M7 | 多进程服务 | 3–4 天 | ☑ |
 | M8 | Overlap scheduling | 2–3 天 | ☑ |
-| M9 | Tensor Parallel（理解级） | 2–3 天 | ☐ |
+| M9 | Tensor Parallel（理解级） | 2–3 天 | ☑ |
 | M10 | Kernel / MoE（选做） | 选做 | ☐ |
 
 核心主线约 30–35 个专注日。
@@ -473,9 +473,12 @@ python3 playground/c0_single_loop.py
 
 **验收**
 
-- `tp=1` 输出与 M6 完全一致。
-- 用 world_size=1 的进程组跑通集合通信单测。
-- 能画出 QKV / O / gate_up / down 的切分轴。
+- [x] `tp=1` 输出与 M6 完全一致。
+- [x] 用 world_size=1 的进程组跑通集合通信单测。
+- [x] 能画出 QKV / O / gate_up / down 的切分轴（见 `notes/M9.md`）。
+- [x] 额外验收：CPU Gloo 两 rank tiny Qwen3 对齐 HF / TP=1，覆盖 KV 复制、词表 padding 与随机采样广播。
+
+范围：只支持 WORLD TP 组；Service 不自动启动多个 rank。未实测 NCCL 多 GPU 或 TP 性能，详见 `PROGRESS.md`。
 
 **口述题**
 

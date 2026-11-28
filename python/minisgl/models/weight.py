@@ -14,10 +14,11 @@
        ▼
     模型对象
 
-所以 load_weight **只做两件事**：
+所以 load_weight 负责三步：
 
 1. 从 safetensors 读出张量；
-2. 把 HF 的名字改成模型用的名字。
+2. TP>1 时按原始 HF 名字切成本 rank 分片；
+3. 把 HF 的名字改成模型用的名字，并融合 QKV / gate_up。
 
 它**不负责**把张量装进模型对象（那是 load_state_dict 的事），
 也**不负责** dtype 转换、tied embedding 处理（那是模型构造时的事）。
@@ -120,7 +121,50 @@ def _merge_info(name: str) -> tuple[str, str, tuple[str, ...]] | None:
     return None
 
 
-def load_weight(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
+def _shard_weight(name, tensor, info, model_config):
+    """按原始 HF 参数名切分，必须在 Q/K/V、gate/up 融合之前执行。
+
+    weight=[out,in]：Q/K/V、gate/up 切输出轴 0；O/down 切输入轴 1。
+    norm 与 row bias 复制。clone() 很重要：切片即使 contiguous 也可能
+    引用完整权重的 storage；clone 才能真正释放非本 rank 的数据。
+    """
+    if info.tp_size == 1:
+        return tensor
+    rank, size = info.tp_rank, info.tp_size
+
+    def split(dim):
+        if tensor.size(dim) % size:
+            raise ValueError(f"{name} 的维度 {dim} 不能被 tp_size={size} 整除")
+        width = tensor.size(dim) // size
+        return tensor.narrow(dim, rank * width, width).clone()
+
+    if name in ("model.embed_tokens.weight", "lm_head.weight", "lm_head.bias"):
+        # 词表补齐保证各 rank all-gather 输入形状相同。
+        width = (tensor.size(0) + size - 1) // size
+        start = rank * width
+        rows = max(0, min(width, tensor.size(0) - start))
+        local = tensor.new_zeros((width, *tensor.shape[1:]))
+        if rows:
+            local[:rows] = tensor[start:start + rows]
+        return local
+    if any(f".{p}." in name for p in ("k_proj", "v_proj")):
+        if model_config is None:
+            raise ValueError("TP 权重加载需要 model_config，才能按 GQA head 切分")
+        _, local_kv = info.local_heads(model_config.num_qo_heads, model_config.num_kv_heads)
+        if model_config.num_kv_heads < size:
+            replicas = size // model_config.num_kv_heads
+            head_id = rank // replicas
+            width = local_kv * model_config.head_dim
+            return tensor.narrow(0, head_id * width, width).clone()
+        return split(0)
+    if any(f".{p}." in name for p in ("q_proj", "gate_proj", "up_proj")):
+        return split(0)
+    if any(f".{p}.weight" in name for p in ("o_proj", "down_proj")):
+        return split(1)
+    return tensor
+
+
+def load_weight(model_path: str, device: torch.device, *, model_config=None) -> Iterator[tuple[str, torch.Tensor]]:
     """流式加载权重，逐个 yield (参数名, 张量)。
     从文件提取tensor并返回，遇到融合张量缓存
     参数：
@@ -132,9 +176,15 @@ def load_weight(model_path: str, device: torch.device) -> Iterator[tuple[str, to
     - 生成器每次只让一个张量处于"已加载"状态，峰值内存低；
     - 在 8GB 卡上，少一次整模型拷贝很重要。
 
-    M1 只做 tp=1（单卡），所以这里没有张量切分；
-    M9 做 Tensor Parallel 时，会在这里按 rank 切分后再 yield。
+    M9：tp>1 按当前 DistributedInfo 切分权重，Q/K/V、gate/up 各自
+    分片后再融合；需要传 model_config 判断 GQA 的 KV 复制布局。
     """
+    from minisgl.distributed import get_distributed_info
+    info = get_distributed_info()
+    if info.tp_size > 1:
+        if model_config is None:
+            raise ValueError("tp>1 加载权重必须传入 model_config")
+        info.local_heads(model_config.num_qo_heads, model_config.num_kv_heads)
     # 一个模型可能被切成多个文件（例如 model-00001-of-00004.safetensors）。
     # sorted 保证文件顺序稳定，输出顺序可复现。
     files = sorted(glob.glob(str(Path(model_path) / "*.safetensors")))
@@ -163,16 +213,17 @@ def load_weight(model_path: str, device: torch.device) -> Iterator[tuple[str, to
                 # get_tensor 需要的是文件里的原始 key。
                 tensor = f.get_tensor(raw_name)
                 name = raw_name.removeprefix(_STRIP_PREFIX)
+                tensor = _shard_weight(name, tensor, info, model_config)
 
-                info = _merge_info(name)
-                if info is None:
+                info_for_merge = _merge_info(name)
+                if info_for_merge is None:
                     # 普通参数：名字不变，直接交给调用方。
                     # yield 会暂停在这里，等调用方取走后再继续。
                     yield name, tensor
                     continue
 
                 # 融合参数：先放进缓冲，等这一组的槽位都到齐
-                merged_name, slot, slots = info
+                merged_name, slot, slots = info_for_merge
                 merge_buf.setdefault(merged_name, {})[slot] = tensor
 
                 # all(...)：例如 q、k、v 三个槽位是否都已出现

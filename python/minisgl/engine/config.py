@@ -12,7 +12,8 @@ M3-M5 的 Engine 由外部传入已经加载好的 model；M6 让 Engine 自己�
 ========
 
 - `model_path`：本地 HF snapshot 目录（离线模式必须用本地路径）。
-- `device`：单卡设备。
+- `device`：本 rank 使用的设备。
+- `tp_size` / `tp_rank`：必须匹配调用方已初始化的 WORLD TP 布局；不自动启动进程。
 - `dtype`：模型和 KV cache 的数据类型。
 - `page_size`：KV 页大小。
 - `max_running_req`：最大并发请求数，也是 page_table 的行数。
@@ -47,8 +48,13 @@ class EngineConfig:
     cuda_graph_bs: list[int] | None = None
     cuda_graph_max_bs: int | None = 0
     attention_backend: str = "torch_ref"
+    # 调用方先显式建进程组；配置只能匹配它，不能隐式启动其他 rank。
+    tp_size: int = 1
+    tp_rank: int = 0
 
     def __post_init__(self) -> None:
+        from minisgl.distributed import DistributedInfo
+        DistributedInfo(self.tp_size, self.tp_rank)
         assert self.page_size >= 1
         assert self.max_running_req >= 1
         assert 0.0 < self.memory_ratio <= 1.0

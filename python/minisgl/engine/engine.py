@@ -42,6 +42,10 @@ from minisgl.core import (
     set_global_ctx,
 )
 from minisgl.kvcache import MHAKVCache
+from minisgl.distributed import (
+    DistributedInfo, all_reduce, broadcast, get_distributed_info,
+    validate_process_group,
+)
 
 from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory
@@ -86,10 +90,13 @@ def _estimate_num_pages(
     num_pages = available // 每页 KV 大小
     """
     model_config = config.model_config
+    _, local_kv_heads = DistributedInfo(config.tp_size, config.tp_rank).local_heads(
+        model_config.num_qo_heads, model_config.num_kv_heads
+    )
     cache_per_page = (
         2  # K + V
         * model_config.head_dim
-        * model_config.num_kv_heads
+        * local_kv_heads
         * config.page_size
         * config.dtype.itemsize
         * model_config.num_layers
@@ -107,7 +114,7 @@ def _estimate_num_pages(
 
 
 class Engine:
-    """单卡、单进程的最小推理引擎。"""
+    """一个 rank 的推理引擎；TP>1 时由调用方协调相同请求与批次。"""
 
     def __init__(
         self,
@@ -127,6 +134,15 @@ class Engine:
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
 #       获取显卡信息
+
+        self.tp_info = get_distributed_info()
+        validate_process_group(self.tp_info)
+        # 未声明分片布局的普通 callable 按复制模型处理。
+        if getattr(model, "_tp_info", DistributedInfo()) != self.tp_info:
+            raise RuntimeError("模型构造时的 TP 布局与 Engine 不匹配")
+        local_kv_heads = config.num_kv_heads
+        if self.tp_info.tp_size > 1:
+            _, local_kv_heads = self.tp_info.local_heads(config.num_qo_heads, config.num_kv_heads)
 
         # 一个进程只有一个全局 Context；测试里创建多个 Engine 前先清空。
         reset_global_ctx()
@@ -149,6 +165,11 @@ class Engine:
             default_pages if num_pages is None else num_pages
         )#没写就用估算的最大需要页数
 
+        # 公开构造器也可绕过 from_config 单独调用，不能绕过全组容量协商。
+        if self.tp_info.tp_size > 1:
+            pages = torch.tensor(self.num_pages, dtype=torch.int64, device=device)
+            all_reduce(pages, op=torch.distributed.ReduceOp.MIN)
+            self.num_pages = int(pages.item())
         assert self.num_pages >= 1
 
         # 多留 1 页给 dummy（M6 的 CUDA graph 需要一个永远有效的地址）。
@@ -161,7 +182,7 @@ class Engine:
 
         ctx = Context(page_size=page_size)
         ctx.kv_cache = MHAKVCache(
-            num_kv_heads=config.num_kv_heads,
+            num_kv_heads=local_kv_heads,
             num_layers=config.num_layers,
             head_dim=config.head_dim,
             num_pages=pool_pages,
@@ -229,6 +250,10 @@ class Engine:
         from minisgl.layers import set_rope_device
         from minisgl.models import create_model, load_weight
 
+        info = DistributedInfo(config.tp_size, config.tp_rank)
+        if info != get_distributed_info():
+            raise RuntimeError("EngineConfig 与当前 DistributedInfo 不匹配")
+        validate_process_group(info)
         device = config.device
         if device.type == "cuda":
             if device.index is None:
@@ -256,7 +281,7 @@ class Engine:
             torch.set_default_dtype(old_dtype)#恢复默认
 
         model.load_state_dict(
-            dict(load_weight(config.model_path, device))
+            dict(load_weight(config.model_path, device, model_config=config.model_config))
         )
 
         free_after = (
@@ -267,6 +292,13 @@ class Engine:
             if config.num_pages is not None
             else _estimate_num_pages(config, free_before, free_after)
         )
+
+        # 工厂要先协调页数再裁剪 max_seq_len；公开构造器也会独立协商容量。
+        # 调度器在各 rank 执行相同决策，以最紧张的卡为准。
+        if info.tp_size > 1:
+            pages = torch.tensor(num_pages, dtype=torch.int64, device=device)
+            all_reduce(pages, op=torch.distributed.ReduceOp.MIN)
+            num_pages = int(pages.item())
 
         max_seq_len = (
             config.max_seq_len
@@ -290,6 +322,13 @@ class Engine:
         )
         engine.engine_config = config
         return engine
+
+# 旧版本：CPU 必须拿到 token 值才能构造下一步 → 必须同步等 D2H。
+# 新版本：CPU 只需要知道token 会存放在哪，
+# 把“读这个地址”的活排进 GPU 队列 → 值由前一步的 GPU kernel 在队列里填好。
+
+# 提前一点让cpu构造下一步的张量，调度请求，然后gpu再填具体值
+
 
     def forward_batch_async(
         self,
@@ -350,9 +389,14 @@ class Engine:
             for req in batch.reqs:
                 req.complete_one()
 
-            next_tokens_gpu = self.sampler.sample(
-                logits[: batch.size], args
-            ).to(torch.int32)
+            # 只有 rank 0 抽签；其他 rank 即使 RNG 不同也必须使用同一 token。
+            if self.tp_info.tp_rank == 0:
+                next_tokens_gpu = self.sampler.sample(
+                    logits[: batch.size], args
+                ).to(torch.int32)
+            else:
+                next_tokens_gpu = torch.empty(batch.size, dtype=torch.int32, device=self.device)
+            broadcast(next_tokens_gpu)
 
             # 关键：把下一步 decode 的输入 token 写回 GPU token pool。
             # 调度器之后直接从 token pool 取输入，不需要等 CPU 结果。
