@@ -208,7 +208,8 @@ def scheduler_worker(
                     scheduler.overlap_loop()
                     if scheduler.overlap_enabled
                     else scheduler.normal_loop()
-                )
+                   )
+                
                 if results:
                     for uid, token, finished in results:
                         send.put(

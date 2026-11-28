@@ -234,6 +234,7 @@ class Scheduler:
                 token_pool[req.table_idx, start:end] = req.input_ids[
                     start:end
                 ].to(device=device, dtype=torch.int32)
+                #cpu只调度位置，具体数值在token pool里面，只把新的放进去
 
             # 本步真正要计算的 token（GPU 侧）
             input_ids.append(token_pool[req.table_idx, start:end])
@@ -283,7 +284,7 @@ class Scheduler:
 
         return torch.tensor(
             slots, dtype=torch.long, device=self.token_pool.device
-        )
+        )#计算并写入对应位置坐标
 
     def _schedule_and_submit(
         self,
@@ -326,11 +327,13 @@ class Scheduler:
         for req in batch.reqs:
             if not isinstance(req, ChunkedReq):
                 self._inflight[req] = self._inflight.get(req, 0) + 1
+                #由于cpu一直提交，这里记录落后几步
 
-        return _InflightBatch(batch, output, finish_by_length)
+        return _InflightBatch(batch, output, finish_by_length)#提交pending
 
     def _finalize_req(self, req: Req) -> None:
         """真正释放一条已结束请求的资源，保证只释放一次。"""
+        # 调用各种结束函数
         # 用当前的 cached_len 插入缓存；如果是被“多算”的请求，
         # input_ids 可能比 cached_len 短，cache 内部会按实际长度截断，
         # 多出来的页会作为 tail 被释放。
@@ -344,9 +347,11 @@ class Scheduler:
         inflight: _InflightBatch,
     ) -> List[Tuple[int, int, bool]]:
         """等 GPU 结果，更新请求状态并返回本批的 token。"""
+        # 收尾先前发出的请求，更新结果状态
         output = inflight.output
         if output.copy_done_event is not None:
             output.copy_done_event.synchronize()
+            # 结果已经完全写回cpu后触发---保证同步
 
         batch = inflight.batch
         next_tokens = output.next_tokens_cpu.tolist()
@@ -356,10 +361,11 @@ class Scheduler:
             batch.reqs, next_tokens, inflight.finish_by_length
         ):
             if isinstance(req, ChunkedReq):
-                # 中间块不采样、不追加
+                # 中间块不采样、不追加---chunk分块
                 continue
 
             remaining = self._inflight.get(req, 1) - 1
+            # 提前cpu预构建，导致可能提交了往后数个长度大小
             if remaining <= 0:
                 self._inflight.pop(req, None)
             else:
@@ -388,7 +394,7 @@ class Scheduler:
                 # 如果还有已经提交的 batch 包含它，等那些 batch 处理完再释放，
                 # 避免 table 行/页被重复 free。
                 if remaining == 0:
-                    self._finalize_req(req)
+                    self._finalize_req(req)#都结束了
             elif batch.is_prefill and not self.overlap_enabled:
                 # 非 overlap 模式：prefill 结束后立刻把前缀插入缓存。
                 #
@@ -396,6 +402,12 @@ class Scheduler:
                 # page_table；此时插入前缀可能释放/改写仍被 in-flight batch
                 # 使用的页，造成 use-after-free。等请求结束、in-flight 排空后
                 # 在 _finalize_req 里统一插入。
+
+                # ！！！区别只在于prefill结束后的那个时刻，正常的入一次树，overlap不入
+
+                # kv池是自动插入，这里知道是插入radix树，合并替换插入，等结束后再登记上树
+                # 树中共用页有锁保护，但这里是请求的私用页，加入树的时候可能会因为已经存在导致被释放
+                # 进而导致已经提交的下一步操作出错，故此处等到请求结束后再加入树
                 self.cache_manager.cache_req(req, finished=False)
 
             results.append((req.uid, token, finished))
@@ -410,8 +422,8 @@ class Scheduler:
         return self._process_inflight(inflight)
 
     def overlap_loop(self) -> List[Tuple[int, int, bool]] | None:
-        """重叠路径：GPU 算本批时，CPU 调度下一批并处理上一批结果。"""
-        if self._pending is None:
+        """重叠路径：GPU 算本批时，CPU 调度下一批并处理上一批结果。（处于中间调度）"""
+        if self._pending is None: #上一轮已经提交给gpu的批次---pending等待时期
             inflight = self._schedule_and_submit()
             if inflight is None:
                 return None
@@ -429,9 +441,10 @@ class Scheduler:
         )
 
         # prev 的结果现在已经可以读了；这一步的 CPU 处理和下一批 GPU 重叠。
-        results = self._process_inflight(prev)
+        results = self._process_inflight(prev)#提交后等本批
         self._pending = next_inflight
         return results
+    # inflight 还有cpu未处理的，可能是0，1，2，姑且计数，无深流水线
 
     def run_step(self) -> List[Tuple[int, int, bool]] | None:
         """跑一个 step，返回 [(uid, next_token, finished), ...]。
